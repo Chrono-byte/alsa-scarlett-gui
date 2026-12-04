@@ -163,10 +163,6 @@ struct _GtkDial {
   double zero_db_y;
   double *level_breakpoint_angles;
 
-  // cairo patterns dependent on the above
-  cairo_pattern_t *fill_pattern[2][2];
-  cairo_pattern_t *outline_pattern[2];
-
   // pango resources for displaying the peak value
   PangoLayout *peak_layout;
   PangoFontDescription *peak_font_desc;
@@ -340,28 +336,12 @@ static double calculate_dial_radius_from_height(int height) {
   return height / (1 + cos(angle));
 }
 
-// internal replacement for cairo_pattern_add_color_stop_rgb() that
-// dims the color if the widget is insensitive and brightens it by
-// focus_mult
-static void cairo_add_stop_rgb_dim(
-  cairo_pattern_t *pat,
-  double           offset,
-  double           r,
-  double           g,
-  double           b,
-  int              dim,
-  double           focus_mult
-) {
-  double x = dim ? 0.5 : 1.0;
-  x *= focus_mult;
-
-  cairo_pattern_add_color_stop_rgb(pat, offset, r * x, g * x, b * x);
-}
-
 static int update_dial_properties(GtkDial *dial) {
 
-  // always update
-  dial->dim = !gtk_widget_is_sensitive(GTK_WIDGET(dial)) && dial->can_control;
+  int dim = !gtk_widget_is_sensitive(GTK_WIDGET(dial)) && dial->can_control;
+  if (dial->dim != dim)
+    dial->static_cache_valid = 0;
+  dial->dim = dim;
 
   // the rest of the values only depend on the widget size and
   // configuration
@@ -412,40 +392,6 @@ static int update_dial_properties(GtkDial *dial) {
 
     dial->zero_db_x = cos(zero_db_angle) * dial->slider_radius + dial->cx;
     dial->zero_db_y = sin(zero_db_angle) * dial->slider_radius + dial->cy;
-  }
-
-  // generate cairo fill patterns
-  for (int focus = 0; focus <= 1; focus++) {
-    for (int dim = 0; dim <= 1; dim++) {
-      if (dial->fill_pattern[focus][dim])
-        cairo_pattern_destroy(dial->fill_pattern[focus][dim]);
-
-      cairo_pattern_t *pat = cairo_pattern_create_radial(
-        dial->cx + 5, dial->cy + 5, 0, dial->cx, dial->cy, dial->radius
-      );
-      cairo_add_stop_rgb_dim(pat, 0.0, 0.18, 0.18, 0.20, dim, focus ? 1.65 : 1);
-      cairo_add_stop_rgb_dim(pat, 0.4, 0.18, 0.18, 0.20, dim, focus ? 1.65 : 1);
-      cairo_add_stop_rgb_dim(pat, 1.0, 0.40, 0.40, 0.42, dim, focus ? 1.25 : 1);
-
-      dial->fill_pattern[focus][dim] = pat;
-    }
-  }
-
-  // generate cairo outline pattern
-  for (int dim = 0; dim <= 1; dim++) {
-    if (dial->outline_pattern[dim])
-      cairo_pattern_destroy(dial->outline_pattern[dim]);
-
-    cairo_pattern_t *pat = cairo_pattern_create_linear(
-      dial->cx - dial->radius / 2,
-      dial->cy - dial->radius / 2,
-      dial->cx + dial->radius / 2,
-      dial->cy + dial->radius / 2
-    );
-    cairo_add_stop_rgb_dim(pat, 0, 0.6, 0.6, 0.6, dim, 1);
-    cairo_add_stop_rgb_dim(pat, 1, 0.2, 0.2, 0.2, dim, 1);
-
-    dial->outline_pattern[dim] = pat;
   }
 
   // init pango layout for peak value
@@ -991,20 +937,18 @@ static void draw_level_arc(
   }
 }
 
-// draw the value arc (white, for gain setting display)
+// draw the gain setting independently of the live level
 static void draw_value_arc(
   GtkDial *dial,
   cairo_t *cr,
-  double   radius,
-  double   thickness,
-  double   alpha
+  double   radius
 ) {
   if (dial->valp <= 0.0)
     return;
 
-  cairo_set_line_width(cr, thickness);
+  cairo_set_line_width(cr, 3);
   cairo_arc(cr, dial->cx, dial->cy, radius, ANGLE_START, dial->angle);
-  cairo_set_source_rgba_dim(cr, 1, 1, 1, alpha, dial->dim);
+  cairo_set_source_rgba_dim(cr, 0.64, 0.79, 0.96, 1, dial->dim);
   cairo_stroke(cr);
 }
 
@@ -1099,32 +1043,29 @@ static void dial_draw_static(GtkDial *dial) {
       );
     }
 
-    draw_value_arc(dial, cr, dial->slider_radius, 4, 0.5);
-    draw_value_arc(dial, cr, dial->slider_radius, 2, 1);
+    draw_value_arc(dial, cr, dial->slider_radius);
   }
 
   // 4. fill the knob circle
   int has_focus = gtk_widget_has_focus(GTK_WIDGET(dial));
-  cairo_set_source(
-    cr, dial->fill_pattern[has_focus][dial->dim]
-  );
+  cairo_set_source_rgba_dim(cr, 0.14, 0.19, 0.25, 1, dial->dim);
   cairo_arc(
     cr, dial->cx, dial->cy, dial->knob_radius, 0, 2 * M_PI
   );
   cairo_fill(cr);
 
   // 5. draw the knob outline
-  cairo_set_source(cr, dial->outline_pattern[dial->dim]);
+  cairo_set_source_rgba_dim(cr, 0.32, 0.39, 0.48, 1, dial->dim);
   cairo_arc(
     cr, dial->cx, dial->cy, dial->knob_radius, 0, 2 * M_PI
   );
-  cairo_set_line_width(cr, 2);
+  cairo_set_line_width(cr, 1);
   cairo_stroke(cr);
 
   // 6. focus ring
   if (has_focus) {
     cairo_new_path(cr);
-    cairo_set_source_rgba(cr, 1, 0.125, 0.125, 0.5);
+    cairo_set_source_rgba(cr, 0.50, 0.84, 0.75, 1);
     cairo_set_line_width(cr, 2);
     cairo_arc(
       cr, dial->cx, dial->cy,
@@ -1901,15 +1842,6 @@ void gtk_dial_dispose(GObject *o) {
   if (dial->static_cache)
     cairo_surface_destroy(dial->static_cache);
   dial->static_cache = NULL;
-
-  for (int focus = 0; focus <= 1; focus++)
-    for (int dim = 0; dim <= 1; dim++)
-      if (dial->fill_pattern[focus][dim])
-        cairo_pattern_destroy(dial->fill_pattern[focus][dim]);
-
-  for (int dim = 0; dim <= 1; dim++)
-    if (dial->outline_pattern[dim])
-      cairo_pattern_destroy(dial->outline_pattern[dim]);
 
   if (dial->peak_layout)
     g_object_unref(dial->peak_layout);

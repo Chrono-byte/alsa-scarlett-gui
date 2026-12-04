@@ -3,6 +3,7 @@
 
 #include "glow.h"
 #include "gtkhelper.h"
+#include "hardware.h"
 #include "iface-mixer.h"
 #include "presets.h"
 #include "window-preferences.h"
@@ -599,23 +600,35 @@ static void add_talkback_controls_switches(
   gtk_box_append(GTK_BOX(global_controls), box);
 }
 
-static GtkWidget *create_global_box(GtkWidget *grid, int *x, int orient) {
+static GtkWidget *create_global_box(
+  GtkWidget *grid,
+  int       *x,
+  int        orient,
+  int        status_width
+) {
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
   gtk_widget_set_vexpand(box, TRUE);
 
-  GtkWidget *label = gtk_label_new("Global");
-  gtk_widget_add_css_class(label, "controls-label");
-  gtk_widget_set_halign(label, GTK_ALIGN_START);
+  if (!status_width) {
+    GtkWidget *label = gtk_label_new("Device");
+    gtk_widget_add_css_class(label, "controls-label");
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), label);
+  }
   GtkWidget *controls = gtk_box_new(orient, 15);
   gtk_widget_add_css_class(controls, "controls-content");
   gtk_widget_set_vexpand(controls, TRUE);
 
-  gtk_box_append(GTK_BOX(box), label);
+  if (status_width)
+    gtk_widget_add_css_class(controls, "device-status");
   gtk_box_append(GTK_BOX(box), controls);
 
-  gtk_grid_attach(GTK_GRID(grid), box, *x, 0, 1, 1);
-
-  (*x)++;
+  if (status_width) {
+    gtk_grid_attach(GTK_GRID(grid), box, 0, 1, status_width, 1);
+  } else {
+    gtk_grid_attach(GTK_GRID(grid), box, *x, 0, 1, 1);
+    (*x)++;
+  }
 
   return controls;
 }
@@ -968,7 +981,9 @@ static void create_input_controls(
 
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
 
-  GtkWidget *label_ic = gtk_label_new("Analogue Inputs");
+  GtkWidget *label_ic = gtk_label_new(
+    card->pid == PID_VOCASTER_ONE ? "Host Mic" : "Analogue Inputs"
+  );
   gtk_widget_add_css_class(label_ic, "controls-label");
   gtk_widget_set_halign(label_ic, GTK_ALIGN_START);
   gtk_box_append(GTK_BOX(box), label_ic);
@@ -984,10 +999,15 @@ static void create_input_controls(
   gtk_grid_attach(GTK_GRID(top), box, *x, 0, 1, 1);
 
   for (int i = 1; i <= input_count; i++) {
+    if (card->pid == PID_VOCASTER_ONE)
+      break;
+
     GtkWidget *label;
 
     if (input_select_elem) {
       label = make_input_select_alsa_elem(input_select_elem, i);
+    } else if (card->pid == PID_VOCASTER_TWO) {
+      label = gtk_label_new(i == 1 ? "Host" : "Guest");
     } else {
       char s[20];
       snprintf(s, 20, "%d", i);
@@ -1087,6 +1107,155 @@ static void create_input_controls(
   (*x)++;
 }
 
+enum vocaster_monitor_source {
+  VOCASTER_PLAYBACK,
+  VOCASTER_SHOW_MIX_PRE,
+  VOCASTER_SHOW_MIX_POST,
+  VOCASTER_MONITOR_SOURCE_COUNT
+};
+
+static const char *vocaster_monitor_names[] = {
+  [VOCASTER_PLAYBACK] = "Playback Only",
+  [VOCASTER_SHOW_MIX_PRE] = "Show Mix Pre",
+  [VOCASTER_SHOW_MIX_POST] = "Show Mix Post"
+};
+
+struct vocaster_monitor {
+  GtkWidget        *menu;
+  struct alsa_elem *outputs[2];
+  int               routes[VOCASTER_MONITOR_SOURCE_COUNT][2];
+};
+
+static int find_monitor_route(struct alsa_elem *output, const char *name) {
+  int count = alsa_get_item_count(output);
+
+  for (int i = 0; i < count; i++) {
+    char *item = alsa_get_item_name(output, i);
+    gboolean matches = strcmp(item, name) == 0;
+    free(item);
+    if (matches)
+      return i;
+  }
+  return -1;
+}
+
+static void update_vocaster_monitor(struct alsa_elem *elem, void *private) {
+  struct vocaster_monitor *monitor = private;
+  struct alsa_elem *left = monitor->outputs[0];
+  struct alsa_elem *right = monitor->outputs[1];
+  long left_route = alsa_get_elem_value(left);
+  long right_route = alsa_get_elem_value(right);
+  const char *name = "Custom Routing";
+
+  for (int i = 0; i < VOCASTER_MONITOR_SOURCE_COUNT; i++)
+    if (left_route == monitor->routes[i][0] &&
+        right_route == monitor->routes[i][1])
+      name = vocaster_monitor_names[i];
+
+  gtk_menu_button_set_label(GTK_MENU_BUTTON(monitor->menu), name);
+  gtk_widget_set_sensitive(
+    monitor->menu, alsa_get_elem_writable(left) && alsa_get_elem_writable(right)
+  );
+}
+
+static void set_vocaster_monitor(GtkButton *button, gpointer private) {
+  struct vocaster_monitor *monitor = private;
+  int source = GPOINTER_TO_INT(
+    g_object_get_data(G_OBJECT(button), "monitor-source")
+  );
+  long previous[2];
+
+  for (int i = 0; i < 2; i++) {
+    if (!alsa_get_elem_writable(monitor->outputs[i]))
+      return;
+    previous[i] = alsa_get_elem_value(monitor->outputs[i]);
+  }
+
+  for (int i = 0; i < 2; i++) {
+    struct alsa_elem *output = monitor->outputs[i];
+    int route = monitor->routes[source][i];
+    if (previous[i] == route)
+      continue;
+    alsa_set_elem_value(output, route);
+    if (alsa_get_elem_value(output) != route) {
+      for (int j = 0; j <= i; j++)
+        alsa_set_elem_value(monitor->outputs[j], previous[j]);
+      break;
+    }
+  }
+
+  update_vocaster_monitor(NULL, monitor);
+  gtk_menu_button_popdown(GTK_MENU_BUTTON(monitor->menu));
+}
+
+static void free_vocaster_monitor(void *private) {
+  struct vocaster_monitor *monitor = private;
+
+  for (int i = 0; i < 2; i++)
+    alsa_elem_remove_callbacks_by_data(monitor->outputs[i], monitor);
+  g_free(monitor);
+}
+
+static void add_vocaster_monitor(struct alsa_card *card, GtkGrid *grid) {
+  if (card->pid != PID_VOCASTER_ONE)
+    return;
+
+  struct vocaster_monitor monitor = {
+    .outputs = {
+      get_elem_by_name(card->elems, "Analogue Output 01 Playback Enum"),
+      get_elem_by_name(card->elems, "Analogue Output 02 Playback Enum")
+    }
+  };
+  const char *route_names[VOCASTER_MONITOR_SOURCE_COUNT][2] = {
+    [VOCASTER_PLAYBACK] = { "PCM 3", "PCM 4" },
+    [VOCASTER_SHOW_MIX_PRE] = { "Mix A", "Mix B" },
+    [VOCASTER_SHOW_MIX_POST] = { "Mix G", "Mix H" }
+  };
+
+  for (int i = 0; i < 2; i++) {
+    if (!monitor.outputs[i])
+      return;
+    for (int source = 0; source < VOCASTER_MONITOR_SOURCE_COUNT; source++) {
+      int route = find_monitor_route(monitor.outputs[i], route_names[source][i]);
+      if (route < 0)
+        return;
+      monitor.routes[source][i] = route;
+    }
+  }
+
+  monitor.menu = gtk_menu_button_new();
+  struct vocaster_monitor *data = g_new(struct vocaster_monitor, 1);
+  *data = monitor;
+  g_object_set_data_full(
+    G_OBJECT(monitor.menu), "vocaster-monitor", data, free_vocaster_monitor
+  );
+
+  GtkWidget *choices = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  for (int source = 0; source < VOCASTER_MONITOR_SOURCE_COUNT; source++) {
+    GtkWidget *choice = gtk_button_new_with_label(vocaster_monitor_names[source]);
+    gtk_widget_add_css_class(choice, "flat");
+    g_object_set_data(G_OBJECT(choice), "monitor-source", GINT_TO_POINTER(source));
+    g_signal_connect(choice, "clicked", G_CALLBACK(set_vocaster_monitor), data);
+    gtk_box_append(GTK_BOX(choices), choice);
+  }
+
+  GtkWidget *popover = gtk_popover_new();
+  gtk_popover_set_child(GTK_POPOVER(popover), choices);
+  gtk_menu_button_set_popover(GTK_MENU_BUTTON(monitor.menu), popover);
+  gtk_widget_set_tooltip_text(
+    monitor.menu,
+    "Playback Only plays computer audio. Show Mix Post plays the mix sent to recording apps."
+  );
+  GtkWidget *label = gtk_label_new("Monitor Source");
+  gtk_label_set_mnemonic_widget(GTK_LABEL(label), monitor.menu);
+  gtk_grid_attach(grid, label, 0, 6, 2, 1);
+  gtk_grid_attach(grid, monitor.menu, 0, 7, 2, 1);
+
+  for (int i = 0; i < 2; i++)
+    alsa_elem_add_callback(monitor.outputs[i], update_vocaster_monitor, data, NULL);
+  update_vocaster_monitor(NULL, data);
+}
+
 static void create_output_controls(
   struct alsa_card *card,
   GtkWidget        *top,
@@ -1099,7 +1268,8 @@ static void create_output_controls(
 
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
 
-  GtkWidget *label_oc = gtk_label_new("Analogue Outputs");
+  gboolean vocaster = card->pid == PID_VOCASTER_ONE || card->pid == PID_VOCASTER_TWO;
+  GtkWidget *label_oc = gtk_label_new(vocaster ? "Monitoring" : "Analogue Outputs");
   gtk_widget_add_css_class(label_oc, "controls-label");
   gtk_widget_set_halign(label_oc, GTK_ALIGN_START);
   gtk_box_append(GTK_BOX(box), label_oc);
@@ -1286,7 +1456,9 @@ static void create_output_controls(
       gtk_grid_attach(GTK_GRID(output_grid), w, 0, 4, 1, 1);
     } else if (strcmp(elem->name, "Speaker Mute Playback Switch") == 0) {
       w = make_boolean_alsa_elem(
-        elem, "*audio-volume-high", "*audio-volume-muted"
+        elem,
+        vocaster ? "Speakers" : "*audio-volume-high",
+        vocaster ? "Speakers Muted" : "*audio-volume-muted"
       );
       gtk_widget_add_css_class(w, "mute");
       gtk_widget_set_tooltip_text(w, "Mute speaker output");
@@ -1297,7 +1469,9 @@ static void create_output_controls(
       int column = headphones_num > 0 ? headphones_num : 1;
 
       w = make_boolean_alsa_elem(
-        elem, "*audio-headphones-symbolic", "*audio-headphones-symbolic"
+        elem,
+        card->pid == PID_VOCASTER_ONE ? "Headphones" : "*audio-headphones-symbolic",
+        card->pid == PID_VOCASTER_ONE ? "Headphones Muted" : "*audio-headphones-symbolic"
       );
       gtk_widget_add_css_class(w, "mute");
 
@@ -1312,6 +1486,8 @@ static void create_output_controls(
       gtk_grid_attach(GTK_GRID(output_grid), w, column, 5, 1, 1);
     }
   }
+
+  add_vocaster_monitor(card, GTK_GRID(output_grid));
 
   // Add monitor group indicator labels for each output
   for (int i = 0; i < output_count; i++) {
@@ -1329,12 +1505,13 @@ static void create_output_controls(
 static void create_global_controls(
   struct alsa_card *card,
   GtkWidget        *top,
-  int              *x
+  int              *x,
+  int               status_width
 ) {
-  int orient = card->has_speaker_switching
+  int orient = card->has_speaker_switching || status_width
     ? GTK_ORIENTATION_HORIZONTAL
     : GTK_ORIENTATION_VERTICAL;
-  GtkWidget *global_controls = create_global_box(top, x, orient);
+  GtkWidget *global_controls = create_global_box(top, x, orient, status_width);
   GtkWidget *column[3];
 
   for (int i = 0; i < 3; i++)
@@ -1356,14 +1533,43 @@ static void create_global_controls(
   add_speaker_switching_controls_gen4(card, column[0]);
   add_talkback_controls_enum(card, column[1]);
   add_talkback_controls_switches(card, column[1]);
+}
 
-  // Add Presets button if device has a serial number
-  if (card->serial && *card->serial) {
-    GtkWidget *presets_button = create_presets_button(card);
-    gtk_widget_set_valign(presets_button, GTK_ALIGN_END);
-    gtk_widget_set_vexpand(presets_button, TRUE);
-    gtk_box_append(GTK_BOX(column[2]), presets_button);
+static GtkWidget *create_device_toolbar(struct alsa_card *card) {
+  const struct {
+    const char *label;
+    const char *action;
+    gboolean available;
+  } tools[] = {
+    { "Mixer", "win.mixer", TRUE },
+    { "Routing", "win.routing", TRUE },
+    { "Levels", "win.levels", card->has_levels },
+    { "DSP", "win.dsp", card->window_dsp != NULL },
+    { "Configuration", "win.configuration", TRUE }
+  };
+
+  GtkWidget *toolbar = gtk_flow_box_new();
+  gtk_widget_add_css_class(toolbar, "device-toolbar");
+  gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(toolbar), GTK_SELECTION_NONE);
+  gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(toolbar), 6);
+  gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(toolbar), 6);
+  gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(toolbar), 6);
+
+  for (size_t i = 0; i < G_N_ELEMENTS(tools); i++) {
+    if (!tools[i].available)
+      continue;
+
+    GtkWidget *button = gtk_toggle_button_new_with_label(tools[i].label);
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(button), tools[i].action);
+    gtk_flow_box_append(GTK_FLOW_BOX(toolbar), button);
   }
+
+  if (card->serial && *card->serial) {
+    GtkWidget *presets = create_presets_button(card);
+    gtk_flow_box_append(GTK_FLOW_BOX(toolbar), presets);
+  }
+
+  return toolbar;
 }
 
 static GtkWidget *create_main_window_controls(struct alsa_card *card) {
@@ -1403,15 +1609,20 @@ static GtkWidget *create_main_window_controls(struct alsa_card *card) {
     output_count =
       get_max_elem_by_name(card->elems, "Analogue", "Playback Volume");
 
-  create_global_controls(card, top, &x);
+  gboolean compact_status = card->pid == PID_VOCASTER_ONE ||
+                            card->pid == PID_VOCASTER_TWO;
+  if (!compact_status)
+    create_global_controls(card, top, &x, 0);
   create_input_controls(card, top, &x, input_count);
 
-  if (input_count + output_count >= 12) {
+  if (!compact_status && input_count + output_count >= 12) {
     x = 0;
     create_output_controls(card, top, &x, 1, 2, output_count);
   } else {
     create_output_controls(card, top, &x, 0, 1, output_count);
   }
+  if (compact_status)
+    create_global_controls(card, top, &x, x);
 
   return top;
 }
@@ -1519,8 +1730,10 @@ GtkWidget *create_iface_mixer_main(struct alsa_card *card) {
 
   GtkWidget *top = gtk_frame_new(NULL);
   gtk_widget_add_css_class(top, "window-frame");
+  GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_frame_set_child(GTK_FRAME(top), layout);
   GtkWidget *contents = create_main_window_controls(card);
-  gtk_frame_set_child(GTK_FRAME(top), contents);
+  gtk_box_append(GTK_BOX(layout), contents);
 
   GtkWidget *routing_top = create_routing_controls(card);
   if (!routing_top)
@@ -1585,6 +1798,8 @@ GtkWidget *create_iface_mixer_main(struct alsa_card *card) {
   gtk_window_set_child(
     GTK_WINDOW(card->window_preferences), preferences
   );
+
+  gtk_box_prepend(GTK_BOX(layout), create_device_toolbar(card));
 
   return top;
 }

@@ -42,6 +42,7 @@ void update_routing_section_visibility(struct alsa_card *card);
 // Schedule a UI update for a card (runs at idle)
 // Use PENDING_UI_UPDATE_* flags from alsa.h
 void schedule_ui_update(struct alsa_card *card, int flags);
+void cancel_ui_update(struct alsa_card *card);
 
 // Free port enable callback data (for use as GDestroyNotify)
 void port_enable_free_callback_data(void *data);

@@ -41,18 +41,18 @@ static void port_enable_changed(
 static gboolean flush_pending_ui_updates(gpointer user_data) {
   struct alsa_card *card = user_data;
 
-  card->pending_ui_update_idle = FALSE;
+  int flags = card->pending_ui_updates;
+  card->ui_update_source_id = 0;
+  card->pending_ui_updates = 0;
 
-  if (card->pending_ui_updates & PENDING_UI_UPDATE_MIXER_GRID) {
+  if (flags & PENDING_UI_UPDATE_MIXER_GRID) {
     update_mixer_labels(card);
     update_config_io_mixer_labels(card);
     rebuild_mixer_grid(card);
   }
 
-  if (card->pending_ui_updates & PENDING_UI_UPDATE_MONITOR_GROUPS)
+  if (flags & PENDING_UI_UPDATE_MONITOR_GROUPS)
     rebuild_monitor_groups_grid(card);
-
-  card->pending_ui_updates = 0;
 
   return G_SOURCE_REMOVE;
 }
@@ -64,12 +64,15 @@ void schedule_ui_update(struct alsa_card *card, int flags) {
 
   card->pending_ui_updates |= flags;
 
-  if (!card->pending_ui_update_idle) {
-    card->pending_ui_update_idle = TRUE;
-    g_idle_add_full(
+  if (!card->ui_update_source_id)
+    card->ui_update_source_id = g_idle_add_full(
       G_PRIORITY_HIGH_IDLE, flush_pending_ui_updates, card, NULL
     );
-  }
+}
+
+void cancel_ui_update(struct alsa_card *card) {
+  g_clear_handle_id(&card->ui_update_source_id, g_source_remove);
+  card->pending_ui_updates = 0;
 }
 
 // Update the Sources label arrows based on which sections are visible

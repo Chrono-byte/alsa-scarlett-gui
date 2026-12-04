@@ -12,15 +12,23 @@
 struct auto_start_data {
   struct alsa_card *card;
   GtkWidget        *label;
+  guint             source_id;
 };
+
+static void free_auto_start_data(gpointer user_data) {
+  struct auto_start_data *data = user_data;
+
+  g_clear_handle_id(&data->source_id, g_source_remove);
+  g_free(data);
+}
 
 // Auto-start update callback (called via g_idle_add)
 static gboolean auto_start_update(gpointer user_data) {
   struct auto_start_data *data = user_data;
 
+  data->source_id = 0;
   create_update_firmware_window(NULL, data->card, data->label);
 
-  g_free(data);
   return G_SOURCE_REMOVE;
 }
 
@@ -88,7 +96,10 @@ GtkWidget *create_iface_update_main(struct alsa_card *card) {
     struct auto_start_data *data = g_new0(struct auto_start_data, 1);
     data->card = card;
     data->label = w;
-    g_idle_add(auto_start_update, data);
+    data->source_id = g_idle_add(auto_start_update, data);
+    g_object_set_data_full(
+      G_OBJECT(top), "auto_start_data", data, free_auto_start_data
+    );
   } else {
     w = gtk_label_new(
       "A firmware update is available for this device.\n"

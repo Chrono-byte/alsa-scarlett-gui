@@ -6,27 +6,33 @@
 #include "window-iface.h"
 #include "window-modal.h"
 
-// Common cleanup when modal closes (Ok button, X button, or Escape)
 static void modal_cleanup(struct modal_data *modal_data) {
-  // If there was an error and we have a parent label, update it
-  if (modal_data->had_error && modal_data->parent_label)
+  struct alsa_card *card = modal_data->card;
+
+  if (modal_data->phase == MODAL_FAILED && modal_data->parent_label)
     gtk_label_set_text(
       GTK_LABEL(modal_data->parent_label),
       "Update failed. Please close the window and retry."
     );
 
-  alsa_unregister_reopen_callback(modal_data->serial);
-  modal_data->card->window_modal = NULL;
-  check_modal_window_closed();
+  g_clear_handle_id(&modal_data->timeout_id, g_source_remove);
+  if (card->serial &&
+      (modal_data->phase == MODAL_WAITING_FOR_REBOOT ||
+       modal_data->phase == MODAL_REBOOT_TIMED_OUT))
+    alsa_unregister_reopen_callback(card->serial);
+
+  if (card->window_modal == modal_data->dialog)
+    card->window_modal = NULL;
 }
 
 static void modal_no_callback(GtkWidget *w, struct modal_data *modal_data) {
   modal_cleanup(modal_data);
   gtk_window_destroy(GTK_WINDOW(modal_data->dialog));
+  check_modal_window_closed();
 }
 
 static void modal_yes_callback(GtkWidget *w, struct modal_data *modal_data) {
-  modal_data->in_progress = 1;
+  modal_data->phase = MODAL_RUNNING;
 
   // remove the buttons
   GtkWidget *child;
@@ -42,10 +48,12 @@ static void modal_yes_callback(GtkWidget *w, struct modal_data *modal_data) {
     GTK_WINDOW(modal_data->dialog), modal_data->title_active
   );
 
-  // if the card goes away, don't close this window
-  modal_data->card->window_modal = NULL;
-
   modal_data->callback(modal_data);
+}
+
+static gboolean modal_is_busy(struct modal_data *modal_data) {
+  return modal_data->phase == MODAL_RUNNING ||
+         modal_data->phase == MODAL_WAITING_FOR_REBOOT;
 }
 
 // Handle window close (X button)
@@ -53,10 +61,9 @@ static gboolean modal_close_request(
   GtkWindow         *window,
   struct modal_data *modal_data
 ) {
-  if (modal_data->in_progress)
-    return TRUE;
-  modal_cleanup(modal_data);
-  return FALSE;
+  if (!modal_is_busy(modal_data))
+    modal_no_callback(NULL, modal_data);
+  return TRUE;
 }
 
 // Handle Escape key
@@ -67,9 +74,8 @@ static gboolean modal_key_pressed(
   GdkModifierType        state,
   struct modal_data     *modal_data
 ) {
-  if (keyval == GDK_KEY_Escape && !modal_data->in_progress) {
-    modal_cleanup(modal_data);
-    gtk_window_destroy(GTK_WINDOW(modal_data->dialog));
+  if (keyval == GDK_KEY_Escape && !modal_is_busy(modal_data)) {
+    modal_no_callback(NULL, modal_data);
     return TRUE;
   }
   return FALSE;
@@ -78,8 +84,27 @@ static gboolean modal_key_pressed(
 static void free_modal_data(gpointer user_data) {
   struct modal_data *modal_data = user_data;
 
-  g_free(modal_data->serial);
+  if (modal_data->parent_label)
+    g_object_remove_weak_pointer(
+      G_OBJECT(modal_data->parent_label), (gpointer *)&modal_data->parent_label
+    );
+  alsa_card_unref(modal_data->card);
   g_free(modal_data);
+}
+
+void detach_card_modal(struct alsa_card *card) {
+  GtkWidget *dialog = card->window_modal;
+  if (!dialog)
+    return;
+
+  struct modal_data *modal_data = g_object_get_data(
+    G_OBJECT(dialog), "modal_data"
+  );
+  card->window_modal = NULL;
+  if (modal_data->phase == MODAL_CONFIRMING)
+    gtk_window_destroy(GTK_WINDOW(dialog));
+  else
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), NULL);
 }
 
 void create_modal_window(
@@ -98,11 +123,11 @@ void create_modal_window(
   GtkWidget *dialog = gtk_window_new();
 
   struct modal_data *modal_data = g_new0(struct modal_data, 1);
-  modal_data->card = card;
-  modal_data->serial = g_strdup(card->serial);
+  modal_data->card = alsa_card_ref(card);
   modal_data->title_active = title_active;
   modal_data->dialog = dialog;
   modal_data->callback = callback;
+  modal_data->phase = MODAL_CONFIRMING;
 
   gtk_window_set_title(GTK_WINDOW(dialog), title);
   gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
@@ -158,9 +183,8 @@ void create_modal_window(
   );
   gtk_box_append(GTK_BOX(modal_data->button_box), yes_button);
 
-  gtk_widget_set_visible(dialog, TRUE);
-
   card->window_modal = dialog;
+  gtk_widget_set_visible(dialog, TRUE);
 }
 
 void create_modal_window_autostart(
@@ -180,13 +204,16 @@ void create_modal_window_autostart(
   GtkWidget *dialog = gtk_window_new();
 
   struct modal_data *modal_data = g_new0(struct modal_data, 1);
-  modal_data->card = card;
-  modal_data->serial = g_strdup(card->serial);
+  modal_data->card = alsa_card_ref(card);
   modal_data->title_active = title_active;
   modal_data->dialog = dialog;
   modal_data->callback = callback;
   modal_data->parent_label = parent_label;
-  modal_data->in_progress = 1;
+  modal_data->phase = MODAL_RUNNING;
+  if (parent_label)
+    g_object_add_weak_pointer(
+      G_OBJECT(parent_label), (gpointer *)&modal_data->parent_label
+    );
 
   gtk_window_set_title(GTK_WINDOW(dialog), title_active);
   gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
@@ -227,40 +254,49 @@ void create_modal_window_autostart(
   modal_data->progress_bar = gtk_progress_bar_new();
   gtk_box_append(GTK_BOX(modal_data->button_box), modal_data->progress_bar);
 
+  card->window_modal = dialog;
   gtk_widget_set_visible(dialog, TRUE);
 
   // Start the callback
   callback(modal_data);
 }
 
+static void modal_show_result(
+  struct modal_data *modal_data, enum modal_phase phase, const char *message
+) {
+  modal_data->phase = phase;
+
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(modal_data->button_box)))
+    gtk_box_remove(GTK_BOX(modal_data->button_box), child);
+  modal_data->progress_bar = NULL;
+
+  GtkWidget *ok_button = gtk_button_new_with_label("Ok");
+  g_signal_connect(
+    ok_button, "clicked", G_CALLBACK(modal_no_callback), modal_data
+  );
+  gtk_box_append(GTK_BOX(modal_data->button_box), ok_button);
+
+  if (message)
+    gtk_label_set_text(GTK_LABEL(modal_data->label), message);
+}
+
 gboolean modal_update_progress(gpointer user_data) {
   struct progress_data *progress_data = user_data;
   struct modal_data *modal_data = progress_data->modal_data;
 
-  // Done? Replace the progress bar with an Ok button.
-  if (progress_data->progress < 0) {
-    modal_data->had_error = 1;
-    modal_data->in_progress = 0;
-
-    GtkWidget *child;
-    while ((child = gtk_widget_get_first_child(modal_data->button_box)))
-      gtk_box_remove(GTK_BOX(modal_data->button_box), child);
-
-    GtkWidget *ok_button = gtk_button_new_with_label("Ok");
-    g_signal_connect(
-      ok_button, "clicked", G_CALLBACK(modal_no_callback), modal_data
-    );
-    gtk_box_append(GTK_BOX(modal_data->button_box), ok_button);
-  } else {
-    gtk_progress_bar_set_fraction(
-      GTK_PROGRESS_BAR(modal_data->progress_bar),
-      progress_data->progress / 100.0
-    );
+  if (modal_data->phase == MODAL_RUNNING) {
+    if (progress_data->progress < 0) {
+      modal_show_result(modal_data, MODAL_FAILED, progress_data->text);
+    } else {
+      gtk_progress_bar_set_fraction(
+        GTK_PROGRESS_BAR(modal_data->progress_bar),
+        progress_data->progress / 100.0
+      );
+      if (progress_data->text)
+        gtk_label_set_text(GTK_LABEL(modal_data->label), progress_data->text);
+    }
   }
-
-  // Update the label text if we have a new message.
-  if (progress_data->text)
-    gtk_label_set_text(GTK_LABEL(modal_data->label), progress_data->text);
 
   g_free(progress_data->text);
   g_free(progress_data);
@@ -270,36 +306,21 @@ gboolean modal_update_progress(gpointer user_data) {
 // make the progress bar move along
 // if it gets to the end twice, something probably went wrong
 static gboolean update_progress_bar_reboot(gpointer user_data) {
-  struct progress_data *progress_data = user_data;
-  struct modal_data *modal_data = progress_data->modal_data;
+  struct modal_data *modal_data = user_data;
 
-  if (progress_data->progress >= 200) {
-    modal_data->in_progress = 0;
-
-    gtk_label_set_text(
-      GTK_LABEL(modal_data->label),
+  if (modal_data->reboot_ticks >= 200) {
+    modal_data->timeout_id = 0;
+    modal_show_result(
+      modal_data, MODAL_REBOOT_TIMED_OUT,
       "Reboot failed? Try unplugging/replugging/power-cycling the device."
     );
-
-    GtkWidget *child;
-    while ((child = gtk_widget_get_first_child(modal_data->button_box)))
-      gtk_box_remove(GTK_BOX(modal_data->button_box), child);
-
-    GtkWidget *ok_button = gtk_button_new_with_label("Ok");
-    g_signal_connect(
-      ok_button, "clicked", G_CALLBACK(modal_no_callback), modal_data
-    );
-    gtk_box_append(GTK_BOX(modal_data->button_box), ok_button);
-
-    modal_data->timeout_id = 0;
-
     return G_SOURCE_REMOVE;
   }
 
-  progress_data->progress++;
+  modal_data->reboot_ticks++;
   gtk_progress_bar_set_fraction(
     GTK_PROGRESS_BAR(modal_data->progress_bar),
-    (progress_data->progress % 100) / 100.0
+    (modal_data->reboot_ticks % 100) / 100.0
   );
 
   return G_SOURCE_CONTINUE;
@@ -307,14 +328,10 @@ static gboolean update_progress_bar_reboot(gpointer user_data) {
 
 // this is called when the card is seen again so we can close the
 // modal window
-void modal_reopen_callback(void *user_data) {
+static void modal_reopen_callback(void *user_data) {
   struct modal_data *modal_data = user_data;
 
-  // stop the progress bar
-  if (modal_data->timeout_id)
-    g_source_remove(modal_data->timeout_id);
-
-  // close the window
+  modal_cleanup(modal_data);
   gtk_window_destroy(GTK_WINDOW(modal_data->dialog));
 }
 
@@ -322,23 +339,20 @@ void modal_reopen_callback(void *user_data) {
 gboolean modal_start_reboot_progress(gpointer user_data) {
   struct modal_data *modal_data = user_data;
 
+  if (modal_data->phase != MODAL_RUNNING)
+    return G_SOURCE_REMOVE;
+
+  modal_data->phase = MODAL_WAITING_FOR_REBOOT;
   gtk_label_set_text(GTK_LABEL(modal_data->label), "Rebooting...");
 
-  struct progress_data *progress_data = g_new0(struct progress_data, 1);
-  progress_data->modal_data = modal_data;
-  progress_data->progress = 0;
-
-  g_object_set_data_full(
-    G_OBJECT(modal_data->progress_bar), "progress_data", progress_data, g_free
-  );
-
   modal_data->timeout_id = g_timeout_add(
-    75, update_progress_bar_reboot, progress_data
+    75, update_progress_bar_reboot, modal_data
   );
 
-  alsa_register_reopen_callback(
-    modal_data->card->serial, modal_reopen_callback, modal_data
-  );
+  if (modal_data->card->serial)
+    alsa_register_reopen_callback(
+      modal_data->card->serial, modal_reopen_callback, modal_data
+    );
 
   return G_SOURCE_REMOVE;
 }

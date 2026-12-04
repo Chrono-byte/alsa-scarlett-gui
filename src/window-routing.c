@@ -130,15 +130,15 @@ static void routing_preset(
 static GtkWidget *make_preset_menu_button(struct alsa_card *card) {
   GMenu *menu = g_menu_new();
 
-  g_menu_append(menu, "Clear", "routing.preset('clear')");
-  g_menu_append(menu, "Direct", "routing.preset('direct')");
+  g_menu_append(menu, "Clear Routes", "routing.preset('clear')");
+  g_menu_append(menu, "Direct USB Routing", "routing.preset('direct')");
   g_menu_append(menu, "Preamp", "routing.preset('preamp')");
   g_menu_append(menu, "Stereo Out", "routing.preset('stereo_out')");
 
   GtkWidget *button = gtk_menu_button_new();
   gtk_widget_set_halign(button, GTK_ALIGN_CENTER);
   gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
-  gtk_menu_button_set_label(GTK_MENU_BUTTON(button), "Presets");
+  gtk_menu_button_set_label(GTK_MENU_BUTTON(button), "Routing Presets");
   gtk_menu_button_set_menu_model(
     GTK_MENU_BUTTON(button),
     G_MENU_MODEL(menu)
@@ -266,16 +266,14 @@ static void create_routing_grid(struct alsa_card *card) {
     &card->routing_hw_in_grid
   );
   GtkWidget *pcm_in_container = create_routing_group_grid(
-    card, "routing_pcm_in_grid", "PCM Outputs",
-    "PCM Outputs are the digital audio channels sent from the PC to "
-    "the interface over USB, used for audio playback",
+    card, "routing_pcm_in_grid", "Computer Playback",
+    "Audio sent from the computer to the interface",
     GTK_ORIENTATION_VERTICAL, GTK_ALIGN_END, NULL,
     &card->routing_pcm_in_grid
   );
   GtkWidget *pcm_out_container = create_routing_group_grid(
-    card, "routing_pcm_out_grid", "PCM Inputs",
-    "PCM Inputs are the digital audio channels sent from the interface "
-    "to the PC over USB, use for audio recording",
+    card, "routing_pcm_out_grid", "Computer Capture",
+    "Audio sent from the interface to the computer for recording",
     GTK_ORIENTATION_VERTICAL, GTK_ALIGN_START, NULL,
     &card->routing_pcm_out_grid
   );
@@ -2220,7 +2218,13 @@ GtkWidget *create_routing_controls(struct alsa_card *card) {
   GtkWidget *routing_overlay = gtk_overlay_new();
   gtk_widget_add_css_class(routing_overlay, "window-content");
   gtk_widget_add_css_class(routing_overlay, "window-routing");
-  gtk_frame_set_child(GTK_FRAME(top), routing_overlay);
+  GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+  GtkWidget *hint = gtk_label_new("Drag a source to a destination to connect them.");
+  gtk_widget_add_css_class(hint, "routing-hint");
+  gtk_widget_set_halign(hint, GTK_ALIGN_START);
+  gtk_box_append(GTK_BOX(layout), hint);
+  gtk_box_append(GTK_BOX(layout), routing_overlay);
+  gtk_frame_set_child(GTK_FRAME(top), layout);
 
   gtk_overlay_set_child(GTK_OVERLAY(routing_overlay), card->routing_grid);
 

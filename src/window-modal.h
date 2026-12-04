@@ -13,20 +13,29 @@ struct modal_data;
 
 typedef void (*modal_callback)(struct modal_data *data);
 
+enum modal_phase {
+  MODAL_CONFIRMING,
+  MODAL_RUNNING,
+  MODAL_WAITING_FOR_REBOOT,
+  MODAL_REBOOT_TIMED_OUT,
+  MODAL_FAILED,
+};
+
 struct modal_data {
   struct alsa_card *card;
-  char             *serial;
   const char       *title_active;
   GtkWidget        *dialog;
   GtkWidget        *label;
   GtkWidget        *button_box;
   GtkWidget        *progress_bar;
   guint             timeout_id;
+  int               reboot_ticks;
   modal_callback    callback;
   GtkWidget        *parent_label;
-  int               had_error;
-  int               in_progress;
+  enum modal_phase  phase;
 };
+
+void detach_card_modal(struct alsa_card *card);
 
 void create_modal_window(
   GtkWidget        *w,

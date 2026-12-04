@@ -1,8 +1,8 @@
 /* Top-level window frame */
 .window-frame {
-  background: black;
-  color: white;
-  padding: 15px;
+  background: #14181e;
+  color: #edf2f7;
+  padding: 16px;
   border-radius: 0;
   border: none;
 }
@@ -53,9 +53,76 @@
 
 /* Top-level window content */
 .window-content {
-  padding: 15px;
-  border: 2px solid #800000;
-  border-radius: 20px;
+  padding: 14px;
+  border: 1px solid #343e4b;
+  border-radius: 12px;
+}
+
+.window-content.iface-mixer {
+  padding: 0;
+  border: none;
+}
+
+.device-toolbar {
+  padding: 6px;
+  background: #1b222b;
+  border: 1px solid #343e4b;
+  border-radius: 10px;
+}
+
+.window-frame .device-toolbar button {
+  padding: 5px 10px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.window-frame .device-toolbar button:hover {
+  background: #303d4b;
+}
+
+.window-frame .device-toolbar button:checked {
+  background: #21473f;
+  border-color: #497e6f;
+  color: #e0fff3;
+}
+
+.device-status {
+  padding: 8px 12px;
+  font-size: smaller;
+}
+
+.window-frame .device-status button.fixed {
+  background: transparent;
+  border-color: transparent;
+  text-shadow: none;
+}
+
+.window-frame .vocaster button.dsp:checked {
+  background: #21473f;
+  border-color: #497e6f;
+  color: #e0fff3;
+  text-shadow: none;
+}
+
+.window-frame .vocaster button.mute,
+.window-frame .vocaster button.mute:checked,
+.window-frame .vocaster button.input-mute:checked,
+.window-frame .vocaster button.phantom:checked {
+  text-shadow: none;
+  -gtk-icon-shadow: none;
+}
+
+.window-frame .vocaster button.mute:checked,
+.window-frame .vocaster button.input-mute:checked {
+  background: #522d37;
+  border-color: #9b596c;
+  color: #ffe6ed;
+}
+
+.window-frame .vocaster button.phantom:checked {
+  background: #493820;
+  border-color: #866438;
+  color: #fff0cf;
 }
 
 /* Title of the window */
@@ -70,28 +137,32 @@
 
 /* Label above controls-content */
 .controls-label {
-  font-size: smaller;
-  margin-top: -4px;
+  font-weight: 600;
+  color: #e0e8f2;
 }
 
 /* controls-content boxes */
 .controls-content {
-  background: #141414;
-  padding: 10px;
-  border: 1px solid #a00000;
-  border-radius: 5px;
-  color: #d0d0d0;
+  background: #1b222b;
+  padding: 12px;
+  border: 1px solid #343e4b;
+  border-radius: 10px;
+  color: #d8e1eb;
 }
 
 /* Tighten up routing groups and make the background a little lighter */
 .window-routing .controls-content {
-  background: #181818;
-  padding: 5px;
+  background: #202833;
+  padding: 6px;
+}
+
+.routing-hint {
+  color: #b2c0d0;
 }
 
 /* Used when the controls content is at the top level */
 .top-level-content {
-  background: #141414;
+  background: #1b222b;
 }
 
 .route-label {
@@ -100,13 +171,13 @@
 }
 
 .route-label-hover {
-  background: #801010;
-  outline: 2px solid #801010;
+  background: #29564b;
+  outline: 2px solid #29564b;
 }
 
 .route-label:drop(active) {
   box-shadow: none;
-  background: #801010;
+  background: #29564b;
 }
 
 /* Suppress GTK default drop highlight on routing overlay */
@@ -118,7 +189,7 @@
 
 .mixer-corner-label {
   font-size: smaller;
-  color: #808080;
+  color: #aebccc;
 }
 
 .mixer-label-hover {
@@ -149,23 +220,26 @@
 
 label.gain {
   font-size: smaller;
+  font-feature-settings: "tnum";
 }
 
 /* Default button style */
 .window-frame button {
-  border: 1px solid #303030;
-  background: linear-gradient(175deg, #202020, #282828);
+  border: 1px solid #3c4857;
+  border-radius: 7px;
+  background: #26303c;
   box-shadow: none;
-  font-weight: bold;
-  color: #ffffff;
+  font-weight: 600;
+  color: #edf2f7;
 }
 
 .window-frame button.toggle {
-  color: #808080;
+  color: #b0bece;
 }
 
 .window-frame button:focus:focus-visible {
-  outline: 2px solid #801010;
+  outline: 2px solid #80d5be;
+  outline-offset: -2px;
 }
 
 /* padding doesn't work when selected with .window-frame, so use
@@ -177,16 +251,17 @@ button.toggle {
 
 .window-frame button:checked {
   color: #ffffff;
-  border: 1px solid #404040;
+  border: 1px solid #627386;
+  background: #354354;
 }
 
 .window-frame button:hover {
-  background: #303030;
+  background: #303d4b;
 }
 
 .window-frame button:disabled {
-  background: #202020;
-  color: #505050;
+  background: #202832;
+  color: #8997a7;
 }
 
 /* Stop text shadows on buttons from being applied to the popup menu */
@@ -452,12 +527,12 @@ button.toggle {
 }
 
 .window-frame switch:focus:focus-visible {
-  outline: 2px solid #801010;
+  outline: 2px solid #80d5be;
 }
 
 /* Separators */
 .window-frame separator {
-  background: #800000;
+  background: #343e4b;
 }
 
 .window-frame .big-padding {
@@ -476,46 +551,37 @@ button.toggle {
 
 .window-frame notebook > header {
   background: none;
-  border-bottom: 1px solid #a00000;
+  border-bottom: 1px solid #343e4b;
 }
 
 .window-frame notebook > header > tabs > tab {
-  background: #181818;
-  color: #808080;
-  border: 1px solid #404040;
-  border-bottom: none;
+  background: transparent;
+  color: #b0bece;
+  border: none;
   padding: 8px 16px;
-  margin: 2px;
-  border-radius: 5px 5px 0 0;
+  border-radius: 7px 7px 0 0;
 }
 
 .window-frame notebook > header > tabs > tab:checked {
-  background: #141414;
-  color: #ffffff;
-  border: 1px solid #a00000;
-  border-bottom: 1px solid #141414;
-  outline: none;
-  box-shadow: inset 0px -3px #c00000;
+  background: #24332f;
+  color: #e0fff3;
+  box-shadow: inset 0 -2px #80d5be;
 }
 
 .window-frame notebook > header > tabs > tab:hover {
-  background: #282828;
-  box-shadow: inset 0px -3px #ffffff;
-}
-
-.window-frame notebook > header > tabs > tab:focus {
-  outline: none;
+  background: #303d4b;
 }
 
 .window-frame notebook > header > tabs > tab:focus-visible {
-  outline: none;
+  outline: 2px solid #80d5be;
+  outline-offset: -2px;
 }
 
 .window-frame notebook > stack {
-  background: #141414;
-  border: 1px solid #a00000;
-  border-radius: 5px;
-  color: #d0d0d0;
+  background: #1b222b;
+  border: 1px solid #343e4b;
+  border-radius: 8px;
+  color: #d8e1eb;
 }
 
 .window-frame notebook.outer-notebook > stack {
@@ -531,9 +597,9 @@ button.toggle {
 
 .window-frame popover > arrow,
 .window-frame popover > contents {
-  background-color: #282828;
-  color: #d0d0d0;
-  border: 1px solid #a00000;
+  background-color: #26303c;
+  color: #edf2f7;
+  border: 1px solid #465365;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
 }
 
@@ -543,19 +609,10 @@ button.toggle {
 }
 
 /* Popover list item styling */
-.window-frame popover row:hover {
-  background-color: #800000;
-  outline: none;
-}
-
-.window-frame popover row:focus {
-  background-color: #800000;
-  outline: none;
-}
-
+.window-frame popover row:hover,
+.window-frame popover row:focus,
 .window-frame popover row:selected {
-  background-color: #800000;
-  outline: none;
+  background-color: #29564b;
 }
 
 /* Popover checkmark images */

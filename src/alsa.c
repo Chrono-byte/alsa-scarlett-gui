@@ -1149,6 +1149,22 @@ void alsa_elem_change(struct alsa_elem *elem) {
   }
 }
 
+struct alsa_card *alsa_card_ref(struct alsa_card *card) {
+  g_ref_count_inc(&card->ref_count);
+  return card;
+}
+
+void alsa_card_unref(struct alsa_card *card) {
+  if (!g_ref_count_dec(&card->ref_count))
+    return;
+
+  free(card->device);
+  free(card->serial);
+  free(card->name);
+  free(card->fcp_socket);
+  free(card);
+}
+
 static void card_destroy_callback(void *data) {
   struct alsa_card *card = data;
 
@@ -1235,12 +1251,6 @@ static void card_destroy_callback(void *data) {
   if (card->io_channel)
     g_io_channel_unref(card->io_channel);
 
-  free(card->device);
-  free(card->serial);
-  free(card->name);
-  free(card->fcp_socket);
-  free(card);
-
   // go through the alsa_cards array and clear the entry for this card
   for (int i = 0; i < alsa_cards->len; i++) {
     struct alsa_card **card_ptr =
@@ -1248,6 +1258,8 @@ static void card_destroy_callback(void *data) {
     if (*card_ptr == card)
       *card_ptr = NULL;
   }
+
+  alsa_card_unref(card);
 }
 
 void alsa_init_mixer_gains_cache(struct alsa_card *card) {
@@ -1331,10 +1343,11 @@ static void complete_card_init(struct alsa_card *card) {
     struct reopen_callback *rc = g_hash_table_lookup(
       reopen_callbacks, card->serial
     );
-    if (rc)
-      rc->callback(rc->data);
-
-    g_hash_table_remove(reopen_callbacks, card->serial);
+    if (rc) {
+      struct reopen_callback reopen = *rc;
+      g_hash_table_remove(reopen_callbacks, card->serial);
+      reopen.callback(reopen.data);
+    }
   }
 
   // Save initial configuration on first-ever load
@@ -1429,10 +1442,8 @@ static gboolean alsa_card_callback(
     return 1;
   }
 
-  if (mask == SND_CTL_EVENT_MASK_REMOVE) {
-    card_destroy_callback(card);
-    return 0;
-  }
+  if (mask == SND_CTL_EVENT_MASK_REMOVE)
+    return G_SOURCE_REMOVE;
 
   if (!(mask & (SND_CTL_EVENT_MASK_VALUE | SND_CTL_EVENT_MASK_INFO)))
     return 1;
@@ -1504,6 +1515,7 @@ struct alsa_card *card_create(int card_num) {
 
   *card_ptr = calloc(1, sizeof(struct alsa_card));
   struct alsa_card *card = *card_ptr;
+  g_ref_count_init(&card->ref_count);
   card->num = card_num;
   card->elems = g_ptr_array_new();
 

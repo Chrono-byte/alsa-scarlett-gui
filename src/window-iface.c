@@ -18,6 +18,8 @@
 #include "window-routing.h"
 #include "window-startup.h"
 #include "optional-controls.h"
+#include "port-enable.h"
+#include "window-modal.h"
 #include "window-preferences.h"
 
 static GtkWidget *no_cards_window;
@@ -134,6 +136,8 @@ static void cleanup_gain_widget_lists(struct alsa_card *card) {
 
 // Clean up subwindows
 static void cleanup_subwindows(struct alsa_card *card) {
+  cancel_ui_update(card);
+
   // Release refs on routing widgets before destroying routing window
   cleanup_routing_widgets(card);
 
@@ -157,10 +161,7 @@ static void cleanup_subwindows(struct alsa_card *card) {
     gtk_window_destroy(GTK_WINDOW(card->window_startup));
     card->window_startup = NULL;
   }
-  if (card->window_modal) {
-    gtk_window_destroy(GTK_WINDOW(card->window_modal));
-    card->window_modal = NULL;
-  }
+  detach_card_modal(card);
   if (card->window_dsp) {
     gtk_window_destroy(GTK_WINDOW(card->window_dsp));
     card->window_dsp = NULL;
@@ -317,9 +318,27 @@ void create_card_window(struct alsa_card *card) {
     G_CALLBACK(main_window_close_request), card
   );
 
-  gtk_application_window_set_show_menubar(
-    GTK_APPLICATION_WINDOW(card->window_main), TRUE
-  );
+  if (has_mixer) {
+    gtk_application_window_set_show_menubar(
+      GTK_APPLICATION_WINDOW(card->window_main), FALSE
+    );
+    GtkWidget *header = gtk_header_bar_new();
+    GtkWidget *menu = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(menu), "open-menu-symbolic");
+    gtk_menu_button_set_menu_model(
+      GTK_MENU_BUTTON(menu), gtk_application_get_menubar(app)
+    );
+    gtk_widget_set_tooltip_text(menu, "Application menu");
+    gtk_accessible_update_property(
+      GTK_ACCESSIBLE(menu), GTK_ACCESSIBLE_PROPERTY_LABEL, "Application menu", -1
+    );
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), menu);
+    gtk_window_set_titlebar(GTK_WINDOW(card->window_main), header);
+  } else {
+    gtk_application_window_set_show_menubar(
+      GTK_APPLICATION_WINDOW(card->window_main), TRUE
+    );
+  }
   add_window_action_map(GTK_WINDOW(card->window_main));
   if (has_startup)
     add_startup_action_map(card);
@@ -370,6 +389,6 @@ void destroy_card_window(struct alsa_card *card) {
 }
 
 void check_modal_window_closed(void) {
-  if (!window_count)
+  if (!window_count && no_cards_window && !alsa_has_reopen_callbacks())
     gtk_widget_set_visible(no_cards_window, TRUE);
 }

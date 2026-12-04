@@ -264,6 +264,7 @@ struct alsa_elem {
 };
 
 struct alsa_card {
+  grefcount           ref_count;
   int                 num;
   char               *device;
   uint32_t            pid;
@@ -342,7 +343,7 @@ struct alsa_card {
   struct routing_src *hovered_src;
   struct routing_snk *hovered_snk;
   int                 pending_ui_updates;
-  gboolean            pending_ui_update_idle;
+  guint               ui_update_source_id;
   guint               levels_timer;
 
   // PCM channel availability based on sample rate
@@ -441,6 +442,9 @@ struct alsa_elem *alsa_create_optional_enum_elem(
 
 // add to alsa_cards array
 struct alsa_card *card_create(int card_num);
+// Keep the allocation and device metadata alive after disconnect.
+struct alsa_card *alsa_card_ref(struct alsa_card *card);
+void alsa_card_unref(struct alsa_card *card);
 
 // parse elements (used by alsa-sim.c)
 void alsa_set_lr_nums(struct alsa_card *card);
