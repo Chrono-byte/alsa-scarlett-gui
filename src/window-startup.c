@@ -1,14 +1,19 @@
 // SPDX-FileCopyrightText: 2022-2025 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "config-helpers.h"
 #include "device-reset-config.h"
 #include "device-update-firmware.h"
 #include "fcp-socket.h"
+#include "firmware-store.h"
 #include "gtkhelper.h"
 #include "scarlett2.h"
 #include "scarlett2-ioctls.h"
+#include "scarlett4-firmware.h"
 #include "widget-boolean.h"
 #include "widget-drop-down.h"
+#include "window-configuration.h"
+#include "window-geometry.h"
 #include "window-startup.h"
 
 // Wrapper for create_update_firmware_window (passes NULL for parent_label)
@@ -29,16 +34,7 @@ static GtkWidget *small_label(const char *text) {
 }
 
 static GtkWidget *big_label(const char *text) {
-  GtkWidget *view = gtk_text_view_new ();
-  GtkTextBuffer *buffer = gtk_text_view_get_buffer (GTK_TEXT_VIEW (view));
-
-  gtk_text_view_set_wrap_mode (GTK_TEXT_VIEW (view), GTK_WRAP_WORD);
-  gtk_widget_set_size_request (view, 600, -1);
-  gtk_widget_set_sensitive (view, FALSE);
-
-  gtk_text_buffer_set_text (buffer, text, -1);
-
-  return view;
+  return config_wrapped_help_label(text, 70);
 }
 
 static void add_sep(GtkWidget *grid, int *grid_y) {
@@ -269,6 +265,7 @@ static void add_reset_action(
   w = gtk_button_new_with_label(button_label);
   gtk_grid_attach(GTK_GRID(grid), w, 0, *grid_y + 1, 1, 1);
   g_signal_connect(w, "clicked", callback, card);
+  widget_doc_register_named(w, label);
 
   w = big_label(description);
   gtk_grid_attach(GTK_GRID(grid), w, 1, *grid_y, 1, 2);
@@ -342,61 +339,26 @@ static void add_reset_actions(
     G_CALLBACK(create_reset_config_window)
   );
 
-  // Update Firmware
-  struct alsa_elem *firmware_elem =
-    get_elem_by_name(card->elems, "Firmware Version");
-
-  if (!firmware_elem)
+  // Update Firmware, offered only when a newer file is held locally
+  if (!card_firmware_update_available(card))
     return;
 
-  char *s;
+  uint32_t running[FIRMWARE_VERSION_PARTS];
 
-  // FCP/Scarlett4 devices use 4-valued firmware versions
-  if (card->driver_type == DRIVER_TYPE_SOCKET && card->best_firmware_version_4) {
-    long *current = alsa_get_elem_int_values(firmware_elem);
-    if (!current)
-      return;
+  card_running_firmware_version(card, running);
 
-    // Compare 4-valued versions
-    int needs_update = 0;
-    for (int i = 0; i < 4; i++) {
-      if ((uint32_t)current[i] < card->best_firmware_version_4[i]) {
-        needs_update = 1;
-        break;
-      }
-      if ((uint32_t)current[i] > card->best_firmware_version_4[i])
-        break;
-    }
+  char *from = card_format_firmware_version(card, running);
+  char *to = card_format_firmware_version(card, card_best_local_firmware(card));
 
-    if (!needs_update) {
-      g_free(current);
-      return;
-    }
+  char *s = g_strdup_printf(
+    "Updating the firmware will reset the interface to its "
+    "factory default settings and update the firmware from version "
+    "%s to %s.",
+    from, to
+  );
 
-    s = g_strdup_printf(
-      "Updating the firmware will reset the interface to its "
-      "factory default settings and update the firmware from version "
-      "%ld.%ld.%ld.%ld to %u.%u.%u.%u.",
-      current[0], current[1], current[2], current[3],
-      card->best_firmware_version_4[0], card->best_firmware_version_4[1],
-      card->best_firmware_version_4[2], card->best_firmware_version_4[3]
-    );
-    g_free(current);
-  } else {
-    // Scarlett2 devices use single-valued firmware versions
-    int firmware_version = alsa_get_elem_value(firmware_elem);
-
-    if (firmware_version >= card->best_firmware_version)
-      return;
-
-    s = g_strdup_printf(
-      "Updating the firmware will reset the interface to its "
-      "factory default settings and update the firmware from version "
-      "%d to %d.",
-      firmware_version,
-      card->best_firmware_version
-    );
-  }
+  g_free(from);
+  g_free(to);
 
   add_reset_action(
     card,
@@ -418,31 +380,66 @@ static void add_no_startup_controls_msg(GtkWidget *grid) {
   gtk_grid_attach(GTK_GRID(grid), w, 0, 0, 1, 1);
 }
 
-GtkWidget *create_startup_controls(struct alsa_card *card) {
+/* The controls, without the surrounding frame. grid_y ends up zero when
+ * the device has none of them, which is what lets the caller decide
+ * between a placeholder and omitting the tab.
+ */
+static GtkWidget *create_startup_grid(
+  struct alsa_card *card,
+  int              *grid_y
+) {
   GPtrArray *elems = card->elems;
 
-  GtkWidget *top = gtk_frame_new(NULL);
-  gtk_widget_add_css_class(top, "window-frame");
-
-  int grid_y = 0;
-
   GtkWidget *grid = gtk_grid_new();
-  gtk_widget_add_css_class(grid, "window-content");
-  gtk_widget_add_css_class(grid, "top-level-content");
   gtk_widget_add_css_class(grid, "window-startup");
   gtk_grid_set_column_spacing(GTK_GRID(grid), 20);
   gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
-  gtk_frame_set_child(GTK_FRAME(top), grid);
 
-  add_standalone_control(elems, grid, &grid_y);
-  add_phantom_persistence_control(elems, grid, &grid_y);
-  int has_msd = add_msd_control(elems, grid, &grid_y);
-  int has_spdif_mode = add_spdif_mode_control(elems, grid, &grid_y);
+  *grid_y = 0;
+
+  add_standalone_control(elems, grid, grid_y);
+  add_phantom_persistence_control(elems, grid, grid_y);
+  int has_msd = add_msd_control(elems, grid, grid_y);
+  int has_spdif_mode = add_spdif_mode_control(elems, grid, grid_y);
   int show_reboot_option = has_msd || has_spdif_mode;
-  add_reset_actions(card, grid, &grid_y, show_reboot_option);
+  add_reset_actions(card, grid, grid_y, show_reboot_option);
+
+  return grid;
+}
+
+// Used as the main window contents for a device in MSD mode
+GtkWidget *create_startup_controls(struct alsa_card *card) {
+  GtkWidget *top = gtk_frame_new(NULL);
+  gtk_widget_add_css_class(top, "window-frame");
+
+  int grid_y;
+  GtkWidget *grid = create_startup_grid(card, &grid_y);
+  gtk_widget_add_css_class(grid, "window-content");
+  gtk_widget_add_css_class(grid, "top-level-content");
+  gtk_frame_set_child(GTK_FRAME(top), grid);
 
   if (!grid_y)
     add_no_startup_controls_msg(grid);
 
   return top;
+}
+
+void add_startup_tab(GtkWidget *notebook, struct alsa_card *card) {
+  int grid_y;
+  GtkWidget *grid = create_startup_grid(card, &grid_y);
+
+  // Nothing to show, so no tab rather than an empty one
+  if (!grid_y) {
+    g_object_ref_sink(grid);
+    g_object_unref(grid);
+    return;
+  }
+
+  gtk_widget_set_margin(grid, 20);
+
+  GtkWidget *scrolled = wrap_tab_content_scrolled(grid);
+  g_object_set_data(G_OBJECT(scrolled), PAGE_ID_KEY, (gpointer)"startup");
+  gtk_notebook_append_page(
+    GTK_NOTEBOOK(notebook), scrolled, gtk_label_new("Startup")
+  );
 }

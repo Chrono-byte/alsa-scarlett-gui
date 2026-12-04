@@ -1,16 +1,16 @@
-// SPDX-FileCopyrightText: 2022-2025 Geoffrey D. Bennett <g@b4.vu>
+// SPDX-FileCopyrightText: 2022-2026 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <sys/inotify.h>
 #include <alsa/sound/uapi/tlv.h>
 
 #include "alsa.h"
+#include "db.h"
 #include "scarlett2.h"
 #include "scarlett2-firmware.h"
 #include "scarlett4-firmware.h"
 #include "scarlett2-ioctls.h"
 #include "stringhelper.h"
-#include "window-iface.h"
 #include "optional-controls.h"
 #include "custom-names.h"
 #include "port-enable.h"
@@ -28,15 +28,6 @@
 #ifndef SNDRV_CTL_TLVT_FCP_CHANNEL_LABELS
 #define SNDRV_CTL_TLVT_FCP_CHANNEL_LABELS 0x110
 #endif
-
-// names for the port categories
-const char *port_category_names[PC_COUNT] = {
-  NULL,
-  "Hardware Outputs",
-  "Mixer Inputs",
-  "DSP Inputs",
-  "PCM Inputs"
-};
 
 // short names for the port categories (for debug output)
 const char *port_category_short_names[PC_COUNT] = {
@@ -68,6 +59,20 @@ struct reopen_callback {
 // hash table for cards being rebooted
 GHashTable *reopen_callbacks;
 
+// observer notified when a card becomes presentable or goes away
+static const struct alsa_card_lifecycle *card_lifecycle;
+
+// callbacks notified when the set of cards changes
+static GSList *cards_changed_callbacks;
+
+static void cards_changed(void) {
+  for (GSList *l = cards_changed_callbacks; l; l = l->next) {
+    void (*callback)(void) = l->data;
+
+    callback();
+  }
+}
+
 // forward declaration
 void alsa_elem_change(struct alsa_elem *elem);
 
@@ -93,6 +98,27 @@ struct alsa_elem *get_elem_by_name(GPtrArray *elems, const char *name) {
   }
 
   return NULL;
+}
+
+// Set a control by name from a string, as if the user had changed it in
+// the UI: BYTES elements take the text verbatim, others a decimal
+// integer. Returns FALSE if no element has that name. Triggers callbacks
+// either way, so the UI updates.
+gboolean alsa_set_elem_by_name(
+  struct alsa_card *card,
+  const char       *name,
+  const char       *value
+) {
+  struct alsa_elem *elem = get_elem_by_name(card->elems, name);
+  if (!elem)
+    return FALSE;
+
+  if (elem->type == SND_CTL_ELEM_TYPE_BYTES)
+    alsa_set_elem_bytes(elem, value, strlen(value));
+  else
+    alsa_set_elem_value(elem, (int)g_ascii_strtoll(value, NULL, 10));
+
+  return TRUE;
 }
 
 // return the first element with a name starting with the given prefix
@@ -159,6 +185,22 @@ int get_max_elem_by_name(
   }
 
   return max;
+}
+
+// The analogue outputs of the largest Scarlett 2nd/3rd Gen and the
+// Clarett interfaces take their volume either from the hardware volume
+// knob or from their own software volume control. Returns the element
+// choosing between them for one output, or NULL if the device has no
+// such control.
+struct alsa_elem *get_hw_vol_elem(struct alsa_card *card, int lr_num) {
+  char name[64];
+
+  snprintf(
+    name, sizeof(name),
+    "Line Out %02d Volume Control Playback Enum", lr_num
+  );
+
+  return get_elem_by_name(card->elems, name);
 }
 
 // add a callback to the list of callbacks for this element
@@ -286,6 +328,63 @@ long *alsa_get_elem_int_values(struct alsa_elem *elem) {
     values[i] = snd_ctl_elem_value_get_integer(elem_value, i);
 
   return values;
+}
+
+/* The firmware version the card is running, as a bare number for
+ * scarlett2-era devices and dotted components for scarlett4. Returns
+ * NULL if the card reports none. Free with g_free().
+ *
+ * Reads the "Firmware Version" control. card->firmware_version_4 holds
+ * this only for DRIVER_TYPE_SOCKET cards. The best version available as
+ * a local file comes from card_best_local_firmware().
+ */
+char *card_firmware_version(struct alsa_card *card) {
+  struct alsa_elem *elem = get_elem_by_name(card->elems, "Firmware Version");
+
+  if (!elem || elem->count < 1)
+    return NULL;
+
+  if (elem->count == 1)
+    return g_strdup_printf("%ld", alsa_get_elem_value(elem));
+
+  long *values = alsa_get_elem_int_values(elem);
+
+  if (!values)
+    return NULL;
+
+  GString *version = g_string_new(NULL);
+
+  for (int i = 0; i < elem->count; i++)
+    g_string_append_printf(version, i ? ".%ld" : "%ld", values[i]);
+
+  g_free(values);
+
+  return g_string_free(version, FALSE);
+}
+
+/* The version of the fcp-server this card is served by, or NULL if it
+ * reports none. Free with g_free().
+ *
+ * Reads the "FCP Server Version" control, a NUL-terminated string in a
+ * fixed-size BYTES control, published verbatim including any
+ * git-describe suffix. Only socket cards have one; a socket card
+ * without one is served by a server predating the control.
+ */
+char *card_fcp_server_version(struct alsa_card *card) {
+  struct alsa_elem *elem =
+    get_elem_by_name(card->elems, "FCP Server Version");
+
+  if (!elem)
+    return NULL;
+
+  size_t size = 0;
+  const char *bytes = alsa_get_elem_bytes(elem, &size);
+
+  if (!bytes || !size)
+    return NULL;
+
+  // Not NUL-terminated if the server filled the control completely
+  return g_strndup(bytes, size);
 }
 
 // set multiple int values for an element (e.g., biquad coefficients)
@@ -709,8 +808,6 @@ static void alsa_get_elem(struct alsa_card *card, int numid) {
 
   // get the control's info
   alsa_elem.type = alsa_get_elem_type(&alsa_elem);
-  alsa_elem.name = alsa_get_elem_name(&alsa_elem);
-  alsa_elem.count = alsa_get_elem_count(&alsa_elem);
 
   switch (alsa_elem.type) {
     case SND_CTL_ELEM_TYPE_BOOLEAN:
@@ -722,10 +819,14 @@ static void alsa_get_elem(struct alsa_card *card, int numid) {
       return;
   }
 
-  if (strstr(alsa_elem.name, "Validity"))
+  alsa_elem.name = alsa_get_elem_name(&alsa_elem);
+  alsa_elem.count = alsa_get_elem_count(&alsa_elem);
+
+  if (strstr(alsa_elem.name, "Validity") ||
+      strstr(alsa_elem.name, "Channel Map")) {
+    free(alsa_elem.name);
     return;
-  if (strstr(alsa_elem.name, "Channel Map"))
-    return;
+  }
 
   alsa_get_elem_tlv(&alsa_elem);
 
@@ -751,6 +852,14 @@ static void alsa_get_elem(struct alsa_card *card, int numid) {
     struct alsa_elem *elem = malloc(sizeof(struct alsa_elem));
     *elem = alsa_elem;
 
+    // each element owns its own copy of the strings
+    elem->name = strdup(alsa_elem.name);
+    if (alsa_elem.meter_labels) {
+      elem->meter_labels = calloc(alsa_elem.count, sizeof(char *));
+      for (int j = 0; j < alsa_elem.count; j++)
+        elem->meter_labels[j] = strdup(alsa_elem.meter_labels[j]);
+    }
+
     // Initialise value cache for change detection
     if (elem->count == 1)
       elem->value = alsa_get_elem_value(elem);
@@ -758,6 +867,13 @@ static void alsa_get_elem(struct alsa_card *card, int numid) {
       elem->values = alsa_get_elem_int_values(elem);
 
     g_ptr_array_add(card->elems, elem);
+  }
+
+  free(alsa_elem.name);
+  if (alsa_elem.meter_labels) {
+    for (int i = 0; i < alsa_elem.count; i++)
+      free(alsa_elem.meter_labels[i]);
+    free(alsa_elem.meter_labels);
   }
 }
 
@@ -999,29 +1115,27 @@ static void get_routing_snks(struct alsa_card *card) {
     if (elem->port_category == PC_HW && elem->hw_type == HW_TYPE_ANALOGUE) {
       char ctrl_name[64];
 
-      snprintf(ctrl_name, sizeof(ctrl_name),
-               "Main Group Output %d Playback Switch", elem->lr_num);
-      r->main_group_switch = get_elem_by_name(card->elems, ctrl_name);
+      for (int g = 0; g < card->monitor_group_count; g++) {
+        const char *group_name = card->monitor_group_names[g];
 
-      snprintf(ctrl_name, sizeof(ctrl_name),
-               "Alt Group Output %d Playback Switch", elem->lr_num);
-      r->alt_group_switch = get_elem_by_name(card->elems, ctrl_name);
+        snprintf(ctrl_name, sizeof(ctrl_name),
+                 "%s Group Output %d Playback Switch",
+                 group_name, elem->lr_num);
+        r->monitor_groups[g].enable =
+          get_elem_by_name(card->elems, ctrl_name);
 
-      snprintf(ctrl_name, sizeof(ctrl_name),
-               "Main Group Output %d Source Playback Enum", elem->lr_num);
-      r->main_group_source = get_elem_by_name(card->elems, ctrl_name);
+        snprintf(ctrl_name, sizeof(ctrl_name),
+                 "%s Group Output %d Source Playback Enum",
+                 group_name, elem->lr_num);
+        r->monitor_groups[g].source =
+          get_elem_by_name(card->elems, ctrl_name);
 
-      snprintf(ctrl_name, sizeof(ctrl_name),
-               "Alt Group Output %d Source Playback Enum", elem->lr_num);
-      r->alt_group_source = get_elem_by_name(card->elems, ctrl_name);
-
-      snprintf(ctrl_name, sizeof(ctrl_name),
-               "Main Group Output %d Trim Playback Volume", elem->lr_num);
-      r->main_group_trim = get_elem_by_name(card->elems, ctrl_name);
-
-      snprintf(ctrl_name, sizeof(ctrl_name),
-               "Alt Group Output %d Trim Playback Volume", elem->lr_num);
-      r->alt_group_trim = get_elem_by_name(card->elems, ctrl_name);
+        snprintf(ctrl_name, sizeof(ctrl_name),
+                 "%s Group Output %d Trim Playback Volume",
+                 group_name, elem->lr_num);
+        r->monitor_groups[g].trim =
+          get_elem_by_name(card->elems, ctrl_name);
+      }
 
       // Initialize effective_source_idx to normal routing value
       r->effective_source_idx = alsa_get_elem_value(elem);
@@ -1050,6 +1164,141 @@ static void get_routing_snks(struct alsa_card *card) {
 
   assert(j == count);
   assert(card->routing_out_count[PC_MIX] <= MAX_MUX_IN);
+}
+
+// Detect the device's monitor groups by probing the group switch
+// control names ("Alt" on two-group devices, "Alt 1"/"Alt 2" on
+// three-group devices)
+static void get_monitor_groups(struct alsa_card *card) {
+  static const char *candidates[] = { "Main", "Alt", "Alt 1", "Alt 2" };
+
+  card->monitor_group_count = 0;
+  for (int i = 0;
+       i < (int)G_N_ELEMENTS(candidates) &&
+         card->monitor_group_count < MAX_MONITOR_GROUPS;
+       i++) {
+    char name[64];
+
+    snprintf(
+      name, sizeof(name),
+      "%s Group Output 1 Playback Switch", candidates[i]
+    );
+    if (get_elem_by_name(card->elems, name))
+      card->monitor_group_names[card->monitor_group_count++] =
+        candidates[i];
+  }
+
+  card->monitor_group_select_elem = get_elem_by_name(
+    card->elems, "Monitor Group Playback Enum"
+  );
+  if (!card->monitor_group_select_elem)
+    card->monitor_group_select_elem = get_elem_by_name(
+      card->elems, "Speaker Switching Alt Playback Switch"
+    );
+}
+
+double alsa_get_elem_dB(struct alsa_elem *elem, int value) {
+  int min_db = round(elem->min_cdB / 100.0);
+  int max_db = round(elem->max_cdB / 100.0);
+
+  if (elem->dB_type == SND_CTL_TLVT_DB_LINEAR)
+    return linear_value_to_db(
+      value, elem->min_val, elem->max_val, min_db, max_db
+    );
+
+  if (elem->max_val == elem->min_val)
+    return min_db;
+
+  double scale = (double)(elem->max_cdB - elem->min_cdB) / 100.0 /
+                 (elem->max_val - elem->min_val);
+  double db = (value - elem->min_val) * scale + elem->min_cdB / 100.0;
+
+  if (db > max_db)
+    return max_db;
+  if (db < min_db)
+    return min_db;
+
+  return db;
+}
+
+// find the routing source for an analogue input by channel number
+struct routing_src *get_analogue_input_src(
+  struct alsa_card *card,
+  int               lr_num
+) {
+  for (int i = 0; i < card->routing_srcs->len; i++) {
+    struct routing_src *src = &g_array_index(
+      card->routing_srcs, struct routing_src, i
+    );
+
+    if (src->port_category == PC_HW &&
+        src->hw_type == HW_TYPE_ANALOGUE &&
+        src->lr_num == lr_num)
+      return src;
+  }
+  return NULL;
+}
+
+// Whether the sink is enabled in the given monitor group
+int snk_in_monitor_group(struct routing_snk *r_snk, int group) {
+  struct alsa_elem *enable = r_snk->monitor_groups[group].enable;
+
+  return enable && alsa_get_elem_value(enable);
+}
+
+// Whether the sink is enabled in any monitor group
+int snk_in_any_monitor_group(struct routing_snk *r_snk) {
+  struct alsa_card *card = r_snk->elem->card;
+
+  for (int g = 0; g < card->monitor_group_count; g++)
+    if (snk_in_monitor_group(r_snk, g))
+      return 1;
+  return 0;
+}
+
+// Check if any output is enabled in the given monitor group
+int monitor_group_has_outputs(struct alsa_card *card, int group) {
+  for (int i = 0; i < card->routing_snks->len; i++) {
+    struct routing_snk *snk = &g_array_index(
+      card->routing_snks, struct routing_snk, i
+    );
+
+    if (snk_in_monitor_group(snk, group))
+      return 1;
+  }
+  return 0;
+}
+
+// Which monitor group is active: -1 if the device has no monitor
+// groups or no group has any output enabled, otherwise a group index.
+// Falls back to the first group with enabled outputs when the
+// selected group is empty.
+int get_active_monitor_group(struct alsa_card *card) {
+  if (!card->monitor_group_count)
+    return -1;
+
+  int selected = card->monitor_group_select_elem
+    ? alsa_get_elem_value(card->monitor_group_select_elem)
+    : 0;
+
+  // A dedicated enum selector is authoritative: the selected group is
+  // active even when it has no outputs (everything else is muted).
+  // The gen 4 bool Alt switch instead falls back to a non-empty group.
+  if (card->monitor_group_select_elem &&
+      card->monitor_group_select_elem->type == SND_CTL_ELEM_TYPE_ENUMERATED)
+    return selected >= 0 && selected < card->monitor_group_count
+      ? selected
+      : -1;
+
+  if (selected >= 0 && selected < card->monitor_group_count &&
+      monitor_group_has_outputs(card, selected))
+    return selected;
+
+  for (int g = 0; g < card->monitor_group_count; g++)
+    if (monitor_group_has_outputs(card, g))
+      return g;
+
+  return -1;
 }
 
 // Build lookup table mapping monitor group source enum values to routing
@@ -1111,6 +1360,7 @@ void alsa_get_routing_controls(struct alsa_card *card) {
   }
 
   get_routing_srcs(card);
+  get_monitor_groups(card);
   get_routing_snks(card);
   get_monitor_group_src_map(card);
 
@@ -1174,8 +1424,21 @@ static void card_destroy_callback(void *data) {
     card->levels_timer = 0;
   }
 
-  // close the windows associated with this card
-  destroy_card_window(card);
+  /* Take the card out of the list before anything else, so that nothing
+   * called from here can find a card that is being freed.
+   */
+  for (int i = 0; i < alsa_cards->len; i++) {
+    struct alsa_card **card_ptr =
+      &g_array_index(alsa_cards, struct alsa_card *, i);
+    if (*card_ptr == card)
+      *card_ptr = NULL;
+  }
+
+  // tear down the card's presentation
+  if (card_lifecycle)
+    card_lifecycle->closing(card, 1);
+
+  cards_changed();
 
   // free all elements and their callbacks
   if (card->elems) {
@@ -1251,14 +1514,6 @@ static void card_destroy_callback(void *data) {
   if (card->io_channel)
     g_io_channel_unref(card->io_channel);
 
-  // go through the alsa_cards array and clear the entry for this card
-  for (int i = 0; i < alsa_cards->len; i++) {
-    struct alsa_card **card_ptr =
-      &g_array_index(alsa_cards, struct alsa_card *, i);
-    if (*card_ptr == card)
-      *card_ptr = NULL;
-  }
-
   alsa_card_unref(card);
 }
 
@@ -1308,34 +1563,21 @@ static void complete_card_init(struct alsa_card *card) {
   port_enable_init(card);
   stereo_link_init(card);
   dsp_state_init(card);
-  card->best_firmware_version = scarlett2_get_best_firmware_version(card->pid);
 
-  // For FCP/scarlett4 devices, get the 4-valued best firmware version
-  // and read the current device firmware versions
+  // For FCP/scarlett4 devices, read the current device firmware versions
   if (card->driver_type == DRIVER_TYPE_SOCKET) {
-    card->best_firmware_version_4 = scarlett4_get_best_firmware_version(card->pid);
 
     // Read current device firmware version
-    struct alsa_elem *fw_elem = get_elem_by_name(card->elems, "Firmware Version");
-    if (fw_elem && fw_elem->count == 4) {
-      long *values = alsa_get_elem_int_values(fw_elem);
-      if (values) {
-        for (int i = 0; i < 4; i++)
-          card->firmware_version_4[i] = values[i];
-        g_free(values);
-      }
-    }
+    firmware_version_from_elem(
+      get_elem_by_name(card->elems, "Firmware Version"),
+      card->firmware_version_4
+    );
 
     // Read current device ESP firmware version
-    struct alsa_elem *esp_elem = get_elem_by_name(card->elems, "ESP Firmware Version");
-    if (esp_elem && esp_elem->count == 4) {
-      long *values = alsa_get_elem_int_values(esp_elem);
-      if (values) {
-        for (int i = 0; i < 4; i++)
-          card->esp_firmware_version[i] = values[i];
-        g_free(values);
-      }
-    }
+    firmware_version_from_elem(
+      get_elem_by_name(card->elems, "ESP Firmware Version"),
+      card->esp_firmware_version
+    );
   }
 
   if (card->serial) {
@@ -1353,7 +1595,7 @@ static void complete_card_init(struct alsa_card *card) {
   // Save initial configuration on first-ever load
   save_initial_config(card);
 
-  create_card_window(card);
+  alsa_card_ready(card);
 }
 
 // Check if the Firmware Version control has a TLV and is locked,
@@ -1400,6 +1642,11 @@ static void check_driver_init(
   // The driver is initialised; update the card's driver type
   card->driver_type = DRIVER_TYPE_SOCKET;
 
+  // Discard the placeholder presentation shown while waiting for the
+  // driver; complete_card_init() reports the card ready again
+  if (card_lifecycle)
+    card_lifecycle->closing(card, 0);
+
   // Complete the card initialisation
   complete_card_init(card);
 }
@@ -1442,6 +1689,7 @@ static gboolean alsa_card_callback(
     return 1;
   }
 
+  // Removing the source calls card_destroy_callback.
   if (mask == SND_CTL_EVENT_MASK_REMOVE)
     return G_SOURCE_REMOVE;
 
@@ -1490,6 +1738,10 @@ static struct alsa_card *find_card_by_card_num(int card_num) {
   }
 
   return NULL;
+}
+
+GArray *alsa_get_cards(void) {
+  return alsa_cards;
 }
 
 // create a new entry in the alsa_cards array (either an unused entry
@@ -1566,6 +1818,7 @@ static void alsa_get_usbid(struct alsa_card *card) {
     return;
   }
 
+  card->vid = vid;
   card->pid = pid;
 }
 
@@ -1680,9 +1933,10 @@ static void card_init(struct alsa_card *card) {
 
   card->driver_type = get_driver_type(card);
 
-  // Driver not ready? Create the iface-waiting window
+  // Driver not ready? The card is presentable as-is; the waiting
+  // interface is shown until check_driver_init() takes over
   if (card->driver_type == DRIVER_TYPE_SOCKET_UNINIT) {
-    create_card_window(card);
+    alsa_card_ready(card);
     return;
   }
 
@@ -1715,7 +1969,8 @@ static void alsa_scan_cards(void) {
 
     if (strncmp(snd_ctl_card_info_get_name(info), "Scarlett", 8) != 0 &&
         strncmp(snd_ctl_card_info_get_name(info), "Clarett", 7) != 0 &&
-        strncmp(snd_ctl_card_info_get_name(info), "Vocaster", 8) != 0)
+        strncmp(snd_ctl_card_info_get_name(info), "Vocaster", 8) != 0 &&
+        strncmp(snd_ctl_card_info_get_name(info), "ISA", 3) != 0)
       goto next;
 
     // is there already an entry for this card in alsa_cards?
@@ -1797,6 +2052,23 @@ void alsa_init(void) {
   );
   alsa_inotify_init();
   alsa_scan_cards();
+}
+
+void alsa_set_card_lifecycle(const struct alsa_card_lifecycle *lifecycle) {
+  card_lifecycle = lifecycle;
+}
+
+void alsa_add_cards_changed_callback(void (*callback)(void)) {
+  cards_changed_callbacks = g_slist_prepend(
+    cards_changed_callbacks, callback
+  );
+}
+
+void alsa_card_ready(struct alsa_card *card) {
+  if (card_lifecycle)
+    card_lifecycle->ready(card);
+
+  cards_changed();
 }
 
 void alsa_register_reopen_callback(

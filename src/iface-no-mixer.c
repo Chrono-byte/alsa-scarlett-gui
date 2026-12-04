@@ -7,8 +7,9 @@
 #include "tooltips.h"
 #include "widget-boolean.h"
 #include "widget-drop-down.h"
+#include "window-configuration.h"
+#include "window-geometry.h"
 #include "window-helper.h"
-#include "window-startup.h"
 
 GtkWidget *create_iface_no_mixer_main(struct alsa_card *card) {
   GPtrArray *elems = card->elems;
@@ -37,6 +38,9 @@ GtkWidget *create_iface_no_mixer_main(struct alsa_card *card) {
 
   gtk_box_append(GTK_BOX(input_box), label_ic);
   gtk_box_append(GTK_BOX(output_box), label_oc);
+
+  widget_doc_register_group(input_box, "inputs", NULL, "Input Controls");
+  widget_doc_register_group(output_box, "outputs", NULL, "Output Controls");
 
   GtkWidget *input_grid = gtk_grid_new();
   gtk_grid_set_spacing(GTK_GRID(input_grid), 10);
@@ -117,12 +121,15 @@ GtkWidget *create_iface_no_mixer_main(struct alsa_card *card) {
     }
   }
 
-  card->window_startup = create_subwindow(
-    card, "Startup Configuration", G_CALLBACK(window_startup_close_request)
+  card->window_configuration = create_subwindow(
+    card, "Configuration", G_CALLBACK(window_configuration_close_request)
   );
+  gtk_window_set_resizable(GTK_WINDOW(card->window_configuration), TRUE);
 
-  GtkWidget *startup = create_startup_controls(card);
-  gtk_window_set_child(GTK_WINDOW(card->window_startup), startup);
+  GtkWidget *configuration = create_configuration_controls(card);
+  gtk_window_set_child(
+    GTK_WINDOW(card->window_configuration), configuration
+  );
 
   return top;
 }

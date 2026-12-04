@@ -1,17 +1,18 @@
-// SPDX-FileCopyrightText: 2022-2025 Geoffrey D. Bennett <g@b4.vu>
+// SPDX-FileCopyrightText: 2026 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
 
-#include "alsa.h"
+#include <gtk/gtk.h>
 
-#define DEFAULT_LEVELS_INTERVAL_MS 50
+#ifdef HAVE_ONLINE_UPDATE
 
-// Convert levels update rate in Hz to interval in ms.
-// Returns DEFAULT_LEVELS_INTERVAL_MS for unrecognised values.
-int levels_hz_to_ms(int hz);
+/* Holds only the online settings, so it does not exist in a build
+ * without them.
+ */
 
-// Load per-card preferences from optional state into card struct
-void load_preferences(struct alsa_card *card);
+extern GtkWidget *window_preferences;
 
-GtkWidget *create_preferences_controls(struct alsa_card *card);
+void create_preferences_window(GtkApplication *app);
+
+#endif

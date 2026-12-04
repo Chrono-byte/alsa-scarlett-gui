@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023-2025 Geoffrey D. Bennett <g@b4.vu>
+// SPDX-FileCopyrightText: 2023-2026 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
@@ -32,11 +32,14 @@
 #define PID_SCARLETT_GEN4_16I16  0x821b
 #define PID_SCARLETT_GEN4_18I16  0x821c
 #define PID_SCARLETT_GEN4_18I20  0x821d
+#define PID_ISA_C8X              0x821e
 
-// Supported devices
+// Every device the GUI recognises, split into the series it belongs to
+// and the model within that series
 struct scarlett2_device {
   int         pid;
-  const char *name;
+  const char *series;
+  const char *model;
 };
 
 struct scarlett2_device *get_device_for_pid(int pid);

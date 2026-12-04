@@ -14,6 +14,8 @@
 #include "stereo-link.h"
 #include "stringhelper.h"
 #include "widget-gain.h"
+#include "widget-rotated-label.h"
+#include "window-geometry.h"
 #include "window-mixer.h"
 
 // data structure for rotated label info
@@ -34,11 +36,6 @@ static void rotated_label_info_free(gpointer data) {
   g_free(info->text);
   g_free(info);
 }
-
-// rotation angle for mixer input labels
-#define LABEL_ANGLE (G_PI / 6.0)  // 30°
-#define LABEL_SIN 0.5                       // sin(30°)
-#define LABEL_COS 0.86602540378443864676    // cos(30°)
 
 // vertical padding for rotated label anchor
 #define LABEL_VERTICAL_PAD 5
@@ -150,14 +147,14 @@ static gboolean compute_label_anchor(
     // text_h * sin, so shift anchor left to stay within cell;
     // additional inset moves text further left within cell
     out->anchor_x =
-      out->br.x - text_h * LABEL_SIN - inset;
+      out->br.x - text_h * ROTATED_LABEL_SIN - inset;
     out->anchor_y = out->tl.y + LABEL_VERTICAL_PAD;
   } else {
     // text bottom-left at cell bottom-left; body extends down
     // by text_h * cos, so shift anchor up to stay within cell;
     // additional inset moves text further right within cell
     out->anchor_x = out->tl.x + inset;
-    out->anchor_y = out->br.y - text_h * LABEL_COS;
+    out->anchor_y = out->br.y - text_h * ROTATED_LABEL_COS;
   }
 
   return TRUE;
@@ -193,9 +190,9 @@ static gboolean get_rotated_label_centre(
     ? -info->text_w / 2.0 : info->text_w / 2.0;
   double ty = info->text_h / 2.0;
 
-  // rotate by -LABEL_ANGLE and translate to anchor
-  *cx = anchor.anchor_x + tx * LABEL_COS + ty * LABEL_SIN;
-  *cy = anchor.anchor_y - tx * LABEL_SIN + ty * LABEL_COS;
+  // rotate by -ROTATED_LABEL_ANGLE and translate to anchor
+  *cx = anchor.anchor_x + tx * ROTATED_LABEL_COS + ty * ROTATED_LABEL_SIN;
+  *cy = anchor.anchor_y - tx * ROTATED_LABEL_SIN + ty * ROTATED_LABEL_COS;
   return TRUE;
 }
 
@@ -292,7 +289,7 @@ static void draw_rotated_label_glow(
 
   cairo_save(cr);
   cairo_translate(cr, cx, cy);
-  cairo_rotate(cr, -LABEL_ANGLE);
+  cairo_rotate(cr, -ROTATED_LABEL_ANGLE);
   draw_glow_at(cr, 0, 0, MIXER_GLOW_MAX_WIDTH, level_db);
   cairo_restore(cr);
 }
@@ -312,7 +309,7 @@ static void draw_rotated_stereo_label_glow(
 
   cairo_save(cr);
   cairo_translate(cr, cx, cy);
-  cairo_rotate(cr, -LABEL_ANGLE);
+  cairo_rotate(cr, -ROTATED_LABEL_ANGLE);
   draw_glow_bar_outward(cr, 0, 0, MIXER_GLOW_MAX_WIDTH, level_db_l, -1);
   draw_glow_bar_outward(cr, 0, 0, MIXER_GLOW_MAX_WIDTH, level_db_r, +1);
   cairo_restore(cr);
@@ -687,7 +684,7 @@ static void draw_snk_label(
 
   cairo_save(cr);
   cairo_translate(cr, anchor.anchor_x, anchor.anchor_y);
-  cairo_rotate(cr, -LABEL_ANGLE);
+  cairo_rotate(cr, -ROTATED_LABEL_ANGLE);
 
   // shift text left so it ends (right edge) at the anchor column
   if (is_bottom)
@@ -798,8 +795,8 @@ static void set_rotated_label_text(
   double effective_w = MAX(info->text_w, glow_w);
 
   int required_h = (int)ceil(
-    effective_w * LABEL_SIN +
-    info->text_h * LABEL_COS
+    effective_w * ROTATED_LABEL_SIN +
+    info->text_h * ROTATED_LABEL_COS
   );
   gtk_widget_set_size_request(widget, 1, required_h);
 }
@@ -914,6 +911,34 @@ static struct routing_src *get_mixer_r_src(
       return r_src;
   }
   return NULL;
+}
+
+/* A mix's row and a mixer input's column are each a documented section,
+ * built from the labels at the grid's edges and every gain along it, so
+ * that a crop of one takes in its label. Mixes are lettered as the rest
+ * of the app letters them, from the port number.
+ */
+static void register_mix_row(GtkWidget *widget, struct routing_src *r_src) {
+  char instance[2] = { 'A' + r_src->port_num, 0 };
+  char *title = g_strdup_printf("Mix %s", instance);
+
+  widget_doc_register_group(widget, "mix", instance, title);
+
+  g_free(title);
+}
+
+static void register_mixer_input_column(
+  GtkWidget          *widget,
+  struct routing_snk *r_snk
+) {
+  char instance[8];
+  snprintf(instance, sizeof(instance), "%d", r_snk->elem->lr_num);
+
+  char *title = g_strdup_printf("Mixer In %d", r_snk->elem->lr_num);
+
+  widget_doc_register_group(widget, "mixer-input", instance, title);
+
+  g_free(title);
 }
 
 static void populate_mixer_gain_widgets(struct alsa_card *card) {
@@ -1034,6 +1059,9 @@ static void populate_mixer_gain_widgets(struct alsa_card *card) {
       );
 
       add_mixer_hover_controller(w);
+
+      register_mix_row(w, mix_src);
+      register_mixer_input_column(w, r_snk);
     }
   }
 
@@ -1041,11 +1069,7 @@ static void populate_mixer_gain_widgets(struct alsa_card *card) {
     g_list_reverse(card->mixer_gain_widgets);
 }
 
-GtkWidget *create_mixer_controls(struct alsa_card *card) {
-  GtkWidget *top = gtk_frame_new(NULL);
-  gtk_widget_add_css_class(top, "window-frame");
-
-  // clear any existing mixer gain widgets from previous window
+void cleanup_mixer_gain_widgets(struct alsa_card *card) {
   for (GList *l = card->mixer_gain_widgets; l != NULL; l = l->next) {
     struct mixer_gain_widget *mg = l->data;
     if (mg->widget) {
@@ -1056,6 +1080,13 @@ GtkWidget *create_mixer_controls(struct alsa_card *card) {
   }
   g_list_free(card->mixer_gain_widgets);
   card->mixer_gain_widgets = NULL;
+}
+
+GtkWidget *create_mixer_controls(struct alsa_card *card) {
+  GtkWidget *top = gtk_frame_new(NULL);
+  gtk_widget_add_css_class(top, "window-frame");
+
+  cleanup_mixer_gain_widgets(card);
 
   // create overlay to hold the grid and glow layer
   GtkWidget *mixer_overlay = card->mixer_overlay = gtk_overlay_new();
@@ -1064,8 +1095,13 @@ GtkWidget *create_mixer_controls(struct alsa_card *card) {
   gtk_widget_add_css_class(mixer_overlay, "window-mixer");
   gtk_frame_set_child(GTK_FRAME(top), mixer_overlay);
 
-  // create grid as base child (determines size)
+  /* create grid as base child (determines size)
+   *
+   * The dials sit right up against the edges of their cells, so the
+   * grid has to provide the space between them.
+   */
   GtkWidget *mixer_top = gtk_grid_new();
+  gtk_grid_set_spacing(GTK_GRID(mixer_top), 8);
   gtk_overlay_set_child(GTK_OVERLAY(mixer_overlay), mixer_top);
 
   // create unavailable overlay label (hidden by default)
@@ -1142,6 +1178,9 @@ GtkWidget *create_mixer_controls(struct alsa_card *card) {
     if (r_src) {
       r_src->mixer_label_left = l_left;
       r_src->mixer_label_right = l_right;
+
+      register_mix_row(l_left, r_src);
+      register_mix_row(l_right, r_src);
     }
   }
 
@@ -1188,6 +1227,9 @@ GtkWidget *create_mixer_controls(struct alsa_card *card) {
         GTK_GRID(mixer_top), r_snk->mixer_label_bottom,
         input_num + 1, card->routing_in_count[PC_MIX] + 1, 1, 1
       );
+
+      register_mixer_input_column(r_snk->mixer_label_top, r_snk);
+      register_mixer_input_column(r_snk->mixer_label_bottom, r_snk);
     }
   }
 
@@ -1252,22 +1294,11 @@ void update_mixer_labels(struct alsa_card *card) {
     if (!should_display_snk(r_snk))
       continue;
 
-    int routing_src_idx = alsa_get_elem_value(elem);
-
-    struct routing_src *r_src = &g_array_index(
-      card->routing_srcs, struct routing_src, routing_src_idx
-    );
-
     if (r_snk->mixer_label_top) {
-      char *display_name;
+      char *display_name = get_snk_source_display_name(r_snk);
 
-      // If this mixer input is linked and the connected source is also linked,
-      // show the stereo pair name
-      if (is_snk_linked(r_snk) && is_src_linked(r_src)) {
-        display_name = get_src_pair_display_name(r_src);
-      } else {
-        display_name = g_strdup(get_routing_src_display_name(r_src));
-      }
+      if (!display_name)
+        display_name = g_strdup("Off");
 
       set_rotated_label_text(r_snk->mixer_label_top, display_name);
       set_rotated_label_text(r_snk->mixer_label_bottom, display_name);
@@ -1476,7 +1507,7 @@ void rebuild_mixer_grid(struct alsa_card *card) {
     }
 
     int spacer_w = (int)ceil(
-      last_text_w * LABEL_COS - 37  // 75% of 50, the minimum dial width
+      last_text_w * ROTATED_LABEL_COS - 37  // 75% of 50, the minimum dial width
     );
     if (spacer_w < 0)
       spacer_w = 0;
@@ -1517,19 +1548,13 @@ void recreate_mixer_widgets(struct alsa_card *card) {
 
   GtkGrid *grid = GTK_GRID(card->mixer_grid);
 
-  // Clear existing mixer gain widgets
+  // Detach the existing widgets from the grid, then discard them
   for (GList *l = card->mixer_gain_widgets; l != NULL; l = l->next) {
     struct mixer_gain_widget *mg = l->data;
-    if (mg->widget) {
-      if (gtk_widget_get_parent(mg->widget) == GTK_WIDGET(grid))
-        gtk_grid_remove(grid, mg->widget);
-      cleanup_gain_widget(mg->widget);
-      g_object_unref(mg->widget);
-    }
-    g_free(mg);
+    if (mg->widget && gtk_widget_get_parent(mg->widget) == GTK_WIDGET(grid))
+      gtk_grid_remove(grid, mg->widget);
   }
-  g_list_free(card->mixer_gain_widgets);
-  card->mixer_gain_widgets = NULL;
+  cleanup_mixer_gain_widgets(card);
 
   populate_mixer_gain_widgets(card);
 

@@ -106,9 +106,14 @@ window.
 
 When the “Autogain” control is enabled, the interface will listen to
 the input signal for ten seconds and automatically adjust the gain to
-get the best signal level. When autogain is not running, the
-most-recent autogain exit status is shown below the “Autogain”
-control.
+get the best signal level. An Autogain window opens showing a spinner
+for each channel the interface is running Autogain on, then the result
+for each. “Cancel” stops a run in progress, putting the gain back to
+what it was; “OK” dismisses the results. Autogain can be run on more
+than one channel at a time, so the window is not modal.
+
+The channel’s other controls are unavailable while its Autogain runs,
+since the interface is setting the gain itself.
 
 #### Safe
 
@@ -361,7 +366,9 @@ can set:
 - **Trim** — a volume offset relative to the group’s master volume
 
 When outputs are stereo-linked, they appear as a single pair with a
-stereo-aware source selector and averaged trim.
+stereo-aware source selector and a trim fader per channel. The trim
+faders move together unless Ctrl is held, so the pair can be adjusted
+as one but each speaker can still be calibrated separately.
 
 ## Presets
 
@@ -395,7 +402,6 @@ which meter corresponds to which source or sink.
 | Ctrl-M | Mixer Window |
 | Ctrl-L | Levels Window |
 | Ctrl-G | Configuration Window |
-| Ctrl-T | Startup Window |
 | Ctrl-H | Supported Hardware |
 | Ctrl-/ | About |
 

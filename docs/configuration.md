@@ -120,6 +120,18 @@ as placeholder text. The placeholder shows device-specific
 names where available (e.g., "Mic 1", "Line 3") or generic
 names otherwise.
 
+### Hardware Volume Knob
+
+On the Scarlett 2nd Gen 18i20, 3rd Gen 18i8, 3rd Gen 18i20, and
+the Clarett interfaces, each analogue output row has a speaker
+button. Turn it on to take that output's volume from the big
+volume knob on the front of the interface; turn it off to use
+the output's own volume dial in the main window.
+
+An output following the knob also follows the global mute and
+dim buttons, and its own volume dial and mute button in the
+main window are disabled.
+
 ### Mixer Sub-Tab
 
 The Mixer sub-tab configures mixer inputs and outputs. The
@@ -188,8 +200,11 @@ When outputs are stereo-linked (via the I/O Configuration
 tab), the monitor groups display automatically updates:
 
 - The output shows as a single row with the pair name
-- Trim uses a stereo fader that adjusts both channels together
 - Enable and Source apply to both channels of the pair
+- Trim keeps a separate fader per channel, left then right. Dragging
+  either moves both together and preserves the offset between them;
+  hold Ctrl to move one channel alone, which is how you calibrate a
+  speaker that is louder than its partner
 
 ### Example Use Cases
 

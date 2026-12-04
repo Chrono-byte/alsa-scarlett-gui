@@ -10,6 +10,11 @@
     <file alias="audio-volume-medium.svg">img/audio-volume-medium.svg</file>
     <file alias="audio-volume-muted.svg">img/audio-volume-muted.svg</file>
     <file alias="audio-headphones-symbolic.svg">img/audio-headphones-symbolic.svg</file>
+    <file alias="insert.svg">img/insert.svg</file>
+    <file alias="hpf.svg">img/hpf.svg</file>
+    <file alias="speaker.svg">img/speaker.svg</file>
+    <file alias="link.svg">img/link.svg</file>
+    <file alias="link-broken.svg">img/link-broken.svg</file>
   </gresource>
   <gresource prefix="/vu/b4/alsa-scarlett-gui">
     <file>alsa-scarlett-gui.css</file>

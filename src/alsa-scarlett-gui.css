@@ -150,6 +150,19 @@
   color: #d8e1eb;
 }
 
+/* Space columns via per-child margins instead of grid column spacing,
+   so columns emptied by a disabled input collapse completely. The
+   horizontal padding is halved to absorb the edge children's outer
+   margins, keeping the edge inset the same as the interior gaps. */
+.packed-columns {
+  padding-left: 5px;
+  padding-right: 5px;
+}
+.packed-columns > * {
+  margin-left: 5px;
+  margin-right: 5px;
+}
+
 /* Tighten up routing groups and make the background a little lighter */
 .window-routing .controls-content {
   background: #202833;
@@ -185,6 +198,35 @@
   box-shadow: none;
   outline: none;
   background: transparent;
+}
+
+/* A row title sits beside its expander's arrow, so it doesn't take
+ * controls-label's negative top margin */
+.meter-row-title {
+  margin-top: 0;
+}
+
+/* Level meter groups */
+.meter-group {
+  padding: 5px;
+}
+
+/* The button standing in for a collapsed group, beside its row title */
+.meter-group-chip {
+  padding: 0 4px;
+  min-height: 0;
+  min-width: 0;
+}
+
+.meter-group-title {
+  font-size: smaller;
+  color: #c0c0c0;
+  padding: 0 2px 2px 2px;
+}
+
+.meter-number {
+  font-size: 0.75em;
+  color: #a0a0a0;
 }
 
 .mixer-corner-label {
@@ -304,8 +346,52 @@ button.toggle {
   text-shadow: 0 0 5px #00c000, 0 0 15px #00c000;
 }
 
+/* Pulse the button for as long as the device reports autogain running
+   on the channel, as the hardware button does */
+@keyframes autogain-running {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.35;
+  }
+}
+
 .window-frame button.autogain:checked {
   text-shadow: 0 0 5px #0000ff, 0 0 15px #0000ff;
+  animation: autogain-running 0.7s ease-in-out infinite alternate;
+}
+
+/* Autogain window results */
+.window-frame .autogain-listening {
+  color: #ffffff;
+  text-shadow: 0 0 5px #0000ff, 0 0 15px #0000ff;
+}
+
+.window-frame .autogain-success {
+  color: #ffffff;
+  text-shadow: 0 0 5px #00ff00, 0 0 15px #00c000;
+}
+
+.window-frame .autogain-warning {
+  color: #ffffff;
+  text-shadow: 0 0 5px #ffc000, 0 0 15px #c08000;
+}
+
+.window-frame .autogain-error {
+  color: #ffffff;
+  text-shadow: 0 0 5px #ff0000, 0 0 15px #c00000;
+}
+
+/* The instruction to perform only applies while a run is going. Two
+   classes, so this beats the .dim-label the label already carries. */
+.window-frame .autogain-idle {
+  opacity: 0.4;
+}
+
+.window-frame .autogain-gain {
+  color: #ffffff;
+  font-weight: bold;
 }
 
 .window-frame button.speaker-switching-enable:checked {
@@ -321,6 +407,50 @@ button.toggle {
   text-shadow: 0 0 5px #ff0000, 0 0 15px #c00000;
 }
 
+/* Plain buttons paired with an arrow (monitor group cycle, switch dial)
+ * don't get GtkToggleButton's .toggle class, so give them the same
+ * padding to keep the pair the height of a normal button. As above,
+ * padding needs a selector without .window-frame.
+ */
+.cycle-drop-down button,
+.switch-dial-arrow {
+  padding: 0px 5px 0px 5px;
+}
+
+/* keep the arrow as narrow as its icon rather than the theme's
+ * minimum button width
+ */
+.cycle-drop-down-arrow,
+.switch-dial-arrow {
+  min-width: 0;
+}
+
+/* Monitor group cycle button: green for Main, red for the Alt groups,
+ * matching the Main/Alt toggle above.
+ */
+.window-frame .cycle-drop-down button.selected-main {
+  color: #ffffff;
+  text-shadow: 0 0 5px #00ff00, 0 0 15px #00c000;
+}
+
+.window-frame .cycle-drop-down button.selected-alt1,
+.window-frame .cycle-drop-down button.selected-alt2 {
+  color: #ffffff;
+  text-shadow: 0 0 5px #ff0000, 0 0 15px #c00000;
+}
+
+.window-frame .cycle-drop-down button:disabled {
+  text-shadow: none;
+}
+
+/* On the devices with one three-state control, the Main/Alt button is
+ * disabled while speaker switching is off: neither pair is selected,
+ * so neither colour applies.
+ */
+.window-frame button.speaker-switching-alt:disabled {
+  text-shadow: none;
+}
+
 .window-frame button.talkback-enable:checked {
   text-shadow: 0 0 5px #00c000, 0 0 15px #00c000;
 }
@@ -330,7 +460,8 @@ button.toggle {
 }
 
 /* orange */
-.window-frame .vocaster button.autogain:checked {
+.window-frame .vocaster button.autogain:checked,
+.window-frame .vocaster .autogain-listening {
   text-shadow: 0 0 5px #ffc000, 0 0 15px #ffc000;
 }
 
@@ -412,6 +543,39 @@ button.toggle {
   text-shadow: 0 0 5px #00c000, 0 0 15px #00c000;
 }
 
+/* ISA C8X input controls (Console and Drive are compound widgets, so
+   the class is on the containing box) */
+.window-frame .console button:checked {
+  text-shadow: 0 0 5px #ffc000, 0 0 15px #ffc000;
+}
+
+.window-frame .drive button:checked {
+  text-shadow: 0 0 5px #ffc000, 0 0 15px #ffc000;
+}
+
+.window-frame button.insert image,
+.window-frame button.hpf image {
+  opacity: 0.4;
+  -gtk-icon-size: 20px;
+}
+
+.window-frame button.insert:checked image,
+.window-frame button.hpf:checked image {
+  opacity: 1;
+  filter: drop-shadow(0 0 5px #00c000) drop-shadow(0 0 15px #00c000);
+}
+
+/* stereo link toggle between the channel select buttons */
+.window-frame button.input-link.flat image {
+  opacity: 0.5;
+  -gtk-icon-size: 20px;
+}
+
+.window-frame button.input-link.flat:checked image {
+  opacity: 1;
+  filter: drop-shadow(0 0 5px #4488ff) drop-shadow(0 0 15px #4488ff);
+}
+
 /* Direct Monitor Checked (Solo) */
 .window-frame .direct-monitor:checked {
   text-shadow: 0 0 5px #00c000, 0 0 15px #00c000;
@@ -457,6 +621,11 @@ button.toggle {
   color: #808080;
 }
 
+/* The monitor group / hardware volume tag above an output's dial */
+.window-frame label.output-tag {
+  font-size: smaller;
+}
+
 /* Button controls where checked is dimmer */
 
 /* Mute button */
@@ -471,10 +640,11 @@ button.toggle {
   border-color: #303030;
 }
 
-/* Dim button */
+/* Dim button: amber in both states so that it doesn't read as a
+   second mute button beside the one it shares a cell with */
 .window-frame button.dim {
   color: #ffffff;
-  -gtk-icon-shadow: 0 0 5px #00c000, 0 0 15px #00c000;
+  -gtk-icon-shadow: 0 0 5px #503c00, 0 0 15px #503c00;
   border-color: #404040;
 }
 
@@ -483,17 +653,33 @@ button.toggle {
   border-color: #303030;
 }
 
-/* SW/HW button */
-.window-frame button.sw-hw {
-  color: #ffffff;
-  -gtk-icon-shadow: 0 0 5px #00c000, 0 0 15px #00c000;
+/* Speaker button: analogue output volume from the hardware knob.
+ * The icon carries the state, not the button, so that the frame and
+ * the focus outline match the other buttons.
+ */
+.window-frame button.hw-vol {
   border-color: #404040;
 }
 
-.window-frame button.sw-hw:checked {
-  color: #808080;
-  -gtk-icon-shadow: 0 0 5px #ffc000, 0 0 15px #ffc000;
+.window-frame button.hw-vol > image {
+  opacity: 0.4;
+}
+
+.window-frame button.hw-vol:checked {
   border-color: #303030;
+}
+
+.window-frame button.hw-vol:checked > image {
+  opacity: 1;
+  -gtk-icon-shadow: 0 0 5px #ffc000, 0 0 15px #ffc000;
+}
+
+/* GTK holds a button with an icon child to a wider minimum than one
+ * with a label, which would leave this button wider than the link
+ * button beside it.
+ */
+button.hw-vol {
+  min-width: 0;
 }
 
 /* Textview used for long descriptions in the startup window */
@@ -608,6 +794,16 @@ button.toggle {
   border-radius: 8px;
 }
 
+/* Floating level dial popup (styled to match popovers) */
+.switch-dial-popup {
+  background-color: #282828;
+  color: #d0d0d0;
+  border: 1px solid #a00000;
+  border-radius: 8px;
+  padding: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+
 /* Popover list item styling */
 .window-frame popover row:hover,
 .window-frame popover row:focus,
@@ -702,4 +898,88 @@ button.toggle {
   padding: 20px 40px;
   border-radius: 10px;
   border: 2px solid #ff0000;
+}
+
+/* For text meant to be read literally, character by character */
+.monospace {
+  font-family: monospace;
+}
+
+/* Holds the update notice above the interface's own frame, which keeps
+ * its padding, so this one adds none of its own. Padding here is added
+ * to the interface's on every window that has a holder, whether or not
+ * the notice inside it is showing anything.
+ */
+.notice-holder {
+  padding: 0;
+}
+
+/* Firmware and app update notice in the main window. The side margins
+ * keep a notice too wide to centre short of the window edge, which the
+ * holder's padding used to do at the cost of widening every window.
+ */
+.update-notice {
+  margin: 10px 15px 0 15px;
+  color: #c0c0c0;
+  background: #1c1c1c;
+  padding: 6px 14px;
+  border: 1px solid #404040;
+  border-radius: 12px;
+}
+
+.update-notice label {
+  font-size: smaller;
+}
+
+/* Kept small enough not to make the notice taller than its text */
+.update-notice button {
+  font-size: smaller;
+  min-height: 0;
+  padding: 2px 10px;
+}
+
+/* Stands in for the Update button while the download runs, so it is
+ * sized to leave the row the width the button gives it. The width goes
+ * on the trough, which is what the theme sizes the bar from; its own
+ * default is 152px, which made the notice wider than its text. The
+ * height is left alone, the theme's 4px already being a slim bar.
+ */
+.update-notice .update-progress trough {
+  min-width: 55px;
+}
+
+/* Incidental text: present, but not competing with the question */
+.consent-aside {
+  opacity: 0.7;
+}
+
+/* An offer of detail, distinct from the text asking the question */
+.consent-detail-label {
+  font-size: smaller;
+  font-weight: bold;
+  opacity: 0.8;
+}
+
+/* Routing group headings are menu buttons: no button furniture of their
+   own, so that they read as the headings they replaced, keeping the
+   hover that every other button has */
+.window-routing .group-heading > button {
+  padding: 1px 6px;
+  min-height: 0;
+  /* a menu button is a toggle, which is dimmed until it is on */
+  color: #ffffff;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+.window-routing .group-heading > button:hover {
+  background: #303030;
+}
+
+/* A group with every port hidden keeps its heading, so that the menu to
+   bring the ports back is still there */
+.window-routing .empty-group .group-heading {
+  opacity: 0.5;
 }

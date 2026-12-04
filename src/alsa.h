@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2022-2025 Geoffrey D. Bennett <g@b4.vu>
+// SPDX-FileCopyrightText: 2022-2026 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
@@ -11,9 +11,21 @@
 // simulated cards have card->num set to -1
 #define SIMULATED_CARD_NUM -1
 
+// maximum number of monitor groups (Main, Alt 1, Alt 2)
+#define MAX_MONITOR_GROUPS 3
+
+// controls for one monitor group of one output (NULL if none)
+struct monitor_group_elems {
+  struct alsa_elem *enable;
+  struct alsa_elem *source;
+  struct alsa_elem *trim;
+};
+
 // forward definitions
 struct alsa_elem;
 struct alsa_card;
+struct card_update_status;
+struct card_download;
 
 // typedef for callbacks to update widgets when the alsa element
 // notifies of a change
@@ -30,8 +42,7 @@ enum {
   PC_COUNT // number of port categories
 };
 
-// names for the port categories
-extern const char *port_category_names[PC_COUNT];
+// short names for the port categories (for debug output)
 extern const char *port_category_short_names[PC_COUNT];
 
 // hardware types
@@ -105,6 +116,10 @@ struct routing_src {
 
   // the label widget (for updating text, e.g. PCM availability)
   GtkWidget *label_widget;
+
+  // mixer outputs also get a label drawn at an angle, used in place of
+  // the label above when the port has a name too long to sit under it
+  GtkWidget *rotated_label_widget;
 
   // optional/simulated element for custom name
   struct alsa_elem *custom_name_elem;
@@ -192,13 +207,9 @@ struct routing_snk {
   // cached left channel status (for fixed mixer inputs, based on source)
   int is_left;
 
-  // pointers to monitor group controls (NULL if not applicable)
-  struct alsa_elem *main_group_switch;
-  struct alsa_elem *alt_group_switch;
-  struct alsa_elem *main_group_source;
-  struct alsa_elem *alt_group_source;
-  struct alsa_elem *main_group_trim;
-  struct alsa_elem *alt_group_trim;
+  // per-group monitor group controls, indexed to match the card's
+  // monitor_group_names (NULL if not applicable)
+  struct monitor_group_elems monitor_groups[MAX_MONITOR_GROUPS];
 
   // cached level meter index (-1 if none)
   int level_index;
@@ -267,17 +278,25 @@ struct alsa_card {
   grefcount           ref_count;
   int                 num;
   char               *device;
+
+  // USB vendor and product IDs, both zero if the card isn't a USB
+  // device the GUI recognises
+  uint32_t            vid;
   uint32_t            pid;
   char               *serial;
   char               *name;
   int                 driver_type;
   char               *fcp_socket;
-  int                 best_firmware_version;
 
   // For scarlett4 (big Gen 4) devices with 4-valued versions
   uint32_t            firmware_version_4[4];
   uint32_t            esp_firmware_version[4];
-  uint32_t           *best_firmware_version_4;
+
+  // what the online index offers this card, owned by online-check.c
+  struct card_update_status *update_status;
+
+  // how its automatic firmware download is getting on, likewise
+  struct card_download *download;
   snd_ctl_t          *handle;
   struct pollfd       pfd;
   GPtrArray          *elems;
@@ -289,6 +308,15 @@ struct alsa_card {
   GArray             *routing_snks;
   int                *monitor_group_src_map;
   int                 monitor_group_src_map_count;
+
+  // monitor group names ("Main"/"Alt" or "Main"/"Alt 1"/"Alt 2")
+  // detected from the group switch control names
+  const char         *monitor_group_names[MAX_MONITOR_GROUPS];
+  int                 monitor_group_count;
+
+  // the control selecting the active monitor group; its value is the
+  // group index (a bool control on two-group devices)
+  struct alsa_elem   *monitor_group_select_elem;
   GIOChannel         *io_channel;
   guint               event_source_id;
   GtkWidget          *window_main;
@@ -296,10 +324,9 @@ struct alsa_card {
   GtkWidget          *window_mixer;
   GtkWidget          *window_levels;
   GtkWidget          *window_configuration;
-  GtkWidget          *window_startup;
   GtkWidget          *window_modal;
   GtkWidget          *window_dsp;
-  GtkWidget          *window_preferences;
+  GtkWidget          *window_autogain;
   GtkWidget          *window_main_contents;
   GtkWidget          *routing_grid;
   GtkWidget          *mixer_grid;
@@ -340,8 +367,10 @@ struct alsa_card {
   struct routing_src *src_drag;
   struct routing_snk *snk_drag;
   double              drag_x, drag_y;
+  GtkWidget          *routing_overlay;
   struct routing_src *hovered_src;
   struct routing_snk *hovered_snk;
+  GtkWidget          *hidden_peer_popover;
   int                 pending_ui_updates;
   guint               ui_update_source_id;
   guint               levels_timer;
@@ -374,6 +403,9 @@ struct alsa_card {
 
   // levels timer callback data (for restart_levels_timer)
   void               *levels_data;
+
+  // autogain window state (struct autogain_window in window-autogain.c)
+  void               *autogain_data;
 };
 
 // flags for pending_ui_updates
@@ -385,6 +417,9 @@ void fatal_alsa_error(const char *msg, int err);
 
 // locate elements or get information about them
 struct alsa_elem *get_elem_by_name(GPtrArray *elems, const char *name);
+gboolean alsa_set_elem_by_name(
+  struct alsa_card *card, const char *name, const char *value
+);
 struct alsa_elem *get_elem_by_prefix(GPtrArray *elems, const char *prefix);
 struct alsa_elem *get_elem_by_substr(GPtrArray *elems, const char *substr);
 int get_max_elem_by_name(
@@ -392,6 +427,7 @@ int get_max_elem_by_name(
   const char *prefix,
   const char *needle
 );
+struct alsa_elem *get_hw_vol_elem(struct alsa_card *card, int lr_num);
 
 // add callback to alsa_elem callback list
 void alsa_elem_add_callback(
@@ -400,6 +436,25 @@ void alsa_elem_add_callback(
   void             *data,
   GDestroyNotify    destroy  // cleanup function, NULL if no cleanup needed
 );
+
+/* The element's value in dB, from the element's own dB scaling
+ * information. Elements whose scaling is a straight range report a
+ * value clamped to it; linear-scaled elements convert through
+ * linear_value_to_db().
+ */
+double alsa_get_elem_dB(struct alsa_elem *elem, int value);
+
+// find the routing source for an analogue input by channel number
+struct routing_src *get_analogue_input_src(
+  struct alsa_card *card,
+  int               lr_num
+);
+
+// monitor group queries
+int snk_in_monitor_group(struct routing_snk *r_snk, int group);
+int snk_in_any_monitor_group(struct routing_snk *r_snk);
+int monitor_group_has_outputs(struct alsa_card *card, int group);
+int get_active_monitor_group(struct alsa_card *card);
 
 // remove all callbacks with matching data pointer from an element
 void alsa_elem_remove_callbacks_by_data(struct alsa_elem *elem, void *data);
@@ -424,6 +479,15 @@ char *alsa_get_item_name(struct alsa_elem *elem, int i);
 const void *alsa_get_elem_bytes(struct alsa_elem *elem, size_t *size);
 void alsa_set_elem_bytes(struct alsa_elem *elem, const void *data, size_t size);
 
+/* The firmware version the card is running: a bare number for
+ * scarlett2-era devices, dotted components for scarlett4. NULL if the
+ * card reports none. Free with g_free().
+ */
+char *card_firmware_version(struct alsa_card *card);
+
+// The fcp-server version serving a card, or NULL. Free with g_free().
+char *card_fcp_server_version(struct alsa_card *card);
+
 // create simulated optional element
 struct alsa_elem *alsa_create_optional_elem(
   struct alsa_card *card,
@@ -446,10 +510,45 @@ struct alsa_card *card_create(int card_num);
 struct alsa_card *alsa_card_ref(struct alsa_card *card);
 void alsa_card_unref(struct alsa_card *card);
 
+/* The array of known cards, as struct alsa_card * entries. Slots
+ * belonging to cards that have gone away are cleared in place rather
+ * than removed, so entries may be NULL and callers must skip them.
+ */
+GArray *alsa_get_cards(void);
+
 // parse elements (used by alsa-sim.c)
 void alsa_set_lr_nums(struct alsa_card *card);
 void alsa_get_routing_controls(struct alsa_card *card);
 void alsa_init_mixer_gains_cache(struct alsa_card *card);
+
+// Card lifecycle observer. alsa.c reports what happened to a card and
+// leaves the presentation decisions to whoever registered these; it
+// never calls into the GUI itself.
+//
+// ready:    the card's controls are known and it can be presented
+// closing:  the card's presentation must be torn down, either because
+//           the card is going away (gone) or because it is about to be
+//           reported ready again with a different interface (!gone).
+//           A card going away is already out of the card list, so an
+//           observer enumerating cards sees the set it is left with.
+struct alsa_card_lifecycle {
+  void (*ready)(struct alsa_card *card);
+  void (*closing)(struct alsa_card *card, int gone);
+};
+
+void alsa_set_card_lifecycle(const struct alsa_card_lifecycle *lifecycle);
+
+// notify the lifecycle observer that a card can be presented
+void alsa_card_ready(struct alsa_card *card);
+
+/* Called whenever a card has been added to or removed from the card
+ * list, for anything derived from the set of connected cards rather than
+ * from one of them. There may be any number of these, and each is called
+ * from the moment it is added: cards are discovered before the
+ * presentation observer above exists, so anything shown during startup
+ * has to be told this way.
+ */
+void alsa_add_cards_changed_callback(void (*callback)(void));
 
 // init
 void alsa_init(void);

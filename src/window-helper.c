@@ -1,14 +1,29 @@
 // SPDX-FileCopyrightText: 2022-2025 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <string.h>
+
 #include "window-helper.h"
 #include "window-iface.h"
 
-gboolean window_startup_close_request(GtkWindow *w, gpointer data) {
+void add_card_style_class(GtkWidget *widget, struct alsa_card *card) {
+  if (strstr(card->name, "4th Gen") ||
+      strstr(card->name, "Gen 4")) {
+    gtk_widget_add_css_class(widget, "gen4");
+  } else if (strstr(card->name, "Scarlett")) {
+    gtk_widget_add_css_class(widget, "scarlett");
+  } else if (strstr(card->name, "Clarett")) {
+    gtk_widget_add_css_class(widget, "clarett");
+  } else if (strstr(card->name, "Vocaster")) {
+    gtk_widget_add_css_class(widget, "vocaster");
+  }
+}
+
+gboolean window_configuration_close_request(GtkWindow *w, gpointer data) {
   struct alsa_card *card = data;
 
   gtk_widget_activate_action(
-    GTK_WIDGET(card->window_main), "win.startup", NULL
+    GTK_WIDGET(card->window_main), "win.configuration", NULL
   );
   return true;
 }
@@ -42,14 +57,15 @@ static gboolean on_key_press(
       case GDK_KEY_l: action = "win.levels";        break;
       case GDK_KEY_d: action = "win.dsp";           break;
       case GDK_KEY_g: action = "win.configuration"; break;
-      case GDK_KEY_t: action = "win.startup";       break;
-      case GDK_KEY_p: action = "win.preferences";   break;
       case GDK_KEY_o: action = "win.load";          break;
       case GDK_KEY_s: action = "win.save";          break;
       case GDK_KEY_i: action = "win.sim";           break;
       case GDK_KEY_slash: action = "win.about";     break;
       case GDK_KEY_q: action = "app.quit";          break;
       case GDK_KEY_h: action = "app.hardware";      break;
+#ifdef HAVE_ONLINE_UPDATE
+      case GDK_KEY_p: action = "app.preferences";   break;
+#endif
     }
 
     if (action) {

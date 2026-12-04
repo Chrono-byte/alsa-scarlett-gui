@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2022-2025 Geoffrey D. Bennett <g@b4.vu>
+// SPDX-FileCopyrightText: 2022-2026 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <gtk/gtk.h>
@@ -13,6 +13,7 @@
 #include "device-port-names.h"
 #include "optional-state.h"
 #include "port-enable.h"
+#include "stringhelper.h"
 #include "widget-boolean.h"
 #include "window-mixer.h"
 #include "window-routing.h"
@@ -132,6 +133,32 @@ char *get_snk_default_pair_name(struct routing_snk *snk) {
 
   // Fall back to constructed name
   return get_snk_generic_pair_name(snk);
+}
+
+int get_snk_pair_headphone_num(struct routing_snk *snk) {
+  char *name = get_snk_default_pair_name(snk);
+
+  if (!name)
+    return -1;
+
+  // a dedicated headphone pair, or a line output pair that also
+  // carries headphone output ("9-10/Headphones 1")
+  const char *hp = strncmp(name, "Headphones", 10) == 0
+    ? name
+    : strstr(name, "/Headphones");
+
+  int num = -1;
+
+  if (hp) {
+    num = get_num_from_string(hp);
+
+    if (num < 0)
+      num = 0;
+  }
+
+  g_free(name);
+
+  return num;
 }
 
 // Find the partner source (the other channel of a stereo pair)
@@ -393,19 +420,6 @@ static void pair_name_changed(struct alsa_elem *elem, void *private) {
   }
 }
 
-// Get the stereo-aware talkback label for a mixer output source
-// Returns newly allocated string that must be freed
-static char *get_talkback_stereo_aware_name(struct routing_src *src) {
-  if (is_src_linked(src) && is_src_left_channel(src)) {
-    // Linked: show "A–B" format
-    return g_strdup_printf(
-      "%c\xe2\x80\x93%c", src->port_num + 'A', src->port_num + 'B'
-    );
-  }
-  // Not linked: show single letter (e.g., "A")
-  return g_strdup_printf("%c", src->port_num + 'A');
-}
-
 // Update talkback button labels for stereo linking
 static void update_talkback_labels(struct alsa_card *card) {
   if (!card || !card->has_talkback || !card->routing_srcs)
@@ -426,7 +440,7 @@ static void update_talkback_labels(struct alsa_card *card) {
     if (!r_src->talkback_widget)
       continue;
 
-    char *name = get_talkback_stereo_aware_name(r_src);
+    char *name = get_src_letter_name(r_src);
     boolean_widget_update_labels(r_src->talkback_widget, name, name);
     g_free(name);
   }
@@ -563,6 +577,36 @@ static int is_valid_stereo_src_connection(
   return src_l_routes_to_snk_l && src_r_routes_to_snk_r;
 }
 
+// Clear a sink's monitor group sources that reference either channel
+// of a source pair (for sinks whose routing to the pair is invalid;
+// the normal routing enum is not effective for sinks in a monitor
+// group, so the group sources must be cleared as well)
+static void clear_snk_mg_sources_for_pair(
+  struct routing_snk *snk,
+  struct routing_src *src_l,
+  struct routing_src *src_r
+) {
+  struct alsa_card *card = snk->elem->card;
+
+  if (!card->monitor_group_src_map)
+    return;
+
+  for (int g = 0; g < card->monitor_group_count; g++) {
+    struct alsa_elem *source = snk->monitor_groups[g].source;
+
+    if (!source)
+      continue;
+
+    int enum_val = alsa_get_elem_value(source);
+    if (enum_val < 0 || enum_val >= card->monitor_group_src_map_count)
+      continue;
+
+    int src_idx = card->monitor_group_src_map[enum_val];
+    if (src_idx == src_l->id || src_idx == src_r->id)
+      alsa_set_elem_value(source, 0);
+  }
+}
+
 // Find all sinks receiving from a source pair and validate routing
 static void validate_src_pair_routing(
   struct routing_src *src_l,
@@ -600,9 +644,29 @@ static void validate_src_pair_routing(
     struct routing_snk *snk_r = snk_is_left ? snk_partner : snk;
 
     if (!is_valid_stereo_src_connection(src_l, src_r, snk_l, snk_r)) {
-      // Invalid routing - clear both channels
-      alsa_set_elem_value(snk_l->elem, 0);
-      alsa_set_elem_value(snk_r->elem, 0);
+      int mono_fan =
+        snk_l->effective_source_idx == snk_r->effective_source_idx;
+
+      if (mono_fan) {
+        // A sink pair fed mono from one channel of the pair: convert
+        // to the stereo-aware L→L / R→R connection and link the sink
+        // pair. Monitor group sources are remapped by
+        // resync_monitor_group_sources()
+        if (!snk_in_any_monitor_group(snk_l)) {
+          alsa_set_elem_value(snk_l->elem, src_l->id);
+          alsa_set_elem_value(snk_r->elem, src_r->id);
+        }
+
+        struct alsa_elem *snk_link_elem = get_snk_link_elem(snk_l);
+        if (snk_link_elem && !alsa_get_elem_value(snk_link_elem))
+          alsa_set_elem_value(snk_link_elem, 1);
+      } else {
+        // Invalid routing - clear both channels
+        alsa_set_elem_value(snk_l->elem, 0);
+        alsa_set_elem_value(snk_r->elem, 0);
+        clear_snk_mg_sources_for_pair(snk_l, src_l, src_r);
+        clear_snk_mg_sources_for_pair(snk_r, src_l, src_r);
+      }
     } else {
       // Valid stereo connection - propagate link to sink pair
       struct alsa_elem *snk_link_elem = get_snk_link_elem(snk_l);
@@ -1150,7 +1214,8 @@ static void sync_monitor_group_source_pair(
 }
 
 // Sync monitor group settings when outputs are linked.
-// Left channel values win for enable/source; trim is averaged.
+// Left channel values win for enable and source.  Trim is left alone:
+// it calibrates each speaker, so linking must not disturb it.
 static void sync_monitor_groups_on_link(
   struct routing_snk *snk_l,
   struct routing_snk *snk_r
@@ -1160,36 +1225,51 @@ static void sync_monitor_groups_on_link(
 
   struct alsa_card *card = snk_l->elem->card;
 
-  // Enable: left wins → write to right
-  if (snk_l->main_group_switch && snk_r->main_group_switch) {
-    long val = alsa_get_elem_value(snk_l->main_group_switch);
-    alsa_set_elem_value(snk_r->main_group_switch, val);
-  }
-  if (snk_l->alt_group_switch && snk_r->alt_group_switch) {
-    long val = alsa_get_elem_value(snk_l->alt_group_switch);
-    alsa_set_elem_value(snk_r->alt_group_switch, val);
-  }
+  for (int g = 0; g < card->monitor_group_count; g++) {
+    struct monitor_group_elems *mg_l = &snk_l->monitor_groups[g];
+    struct monitor_group_elems *mg_r = &snk_r->monitor_groups[g];
 
-  // Source: left wins with partner assignment
-  sync_monitor_group_source_pair(
-    card, snk_l->main_group_source, snk_r->main_group_source
-  );
-  sync_monitor_group_source_pair(
-    card, snk_l->alt_group_source, snk_r->alt_group_source
-  );
+    // Enable: left wins → write to right
+    if (mg_l->enable && mg_r->enable) {
+      long val = alsa_get_elem_value(mg_l->enable);
+      alsa_set_elem_value(mg_r->enable, val);
+    }
 
-  // Trim: average L/R → write average to both
-  if (snk_l->main_group_trim && snk_r->main_group_trim) {
-    long avg = (alsa_get_elem_value(snk_l->main_group_trim) +
-                alsa_get_elem_value(snk_r->main_group_trim)) / 2;
-    alsa_set_elem_value(snk_l->main_group_trim, avg);
-    alsa_set_elem_value(snk_r->main_group_trim, avg);
+    // Source: left wins with partner assignment
+    sync_monitor_group_source_pair(card, mg_l->source, mg_r->source);
   }
-  if (snk_l->alt_group_trim && snk_r->alt_group_trim) {
-    long avg = (alsa_get_elem_value(snk_l->alt_group_trim) +
-                alsa_get_elem_value(snk_r->alt_group_trim)) / 2;
-    alsa_set_elem_value(snk_l->alt_group_trim, avg);
-    alsa_set_elem_value(snk_r->alt_group_trim, avg);
+}
+
+// Re-apply stereo-aware monitor group source pairing to all linked
+// output pairs. Called when a source's link state changes: a linked
+// output pair referencing the source pair needs its right channel
+// remapped (e.g. Mix A/Mix A becomes Mix A/Mix B when Mix A-B links).
+static void resync_monitor_group_sources(struct alsa_card *card) {
+  if (!card->routing_snks || !card->monitor_group_count)
+    return;
+
+  for (int i = 0; i < card->routing_snks->len; i++) {
+    struct routing_snk *snk_l = &g_array_index(
+      card->routing_snks, struct routing_snk, i
+    );
+
+    if (!snk_l->elem ||
+        snk_l->elem->port_category != PC_HW ||
+        snk_l->elem->hw_type != HW_TYPE_ANALOGUE)
+      continue;
+    if (!is_snk_left_channel(snk_l) || !is_snk_linked(snk_l))
+      continue;
+
+    struct routing_snk *snk_r = get_snk_partner(snk_l);
+    if (!snk_r)
+      continue;
+
+    for (int g = 0; g < card->monitor_group_count; g++)
+      sync_monitor_group_source_pair(
+        card,
+        snk_l->monitor_groups[g].source,
+        snk_r->monitor_groups[g].source
+      );
   }
 }
 
@@ -1255,30 +1335,15 @@ static void register_monitor_group_sync_callbacks(
   if (!snk_r)
     return;
 
-  register_mg_sync_pair(
-    snk_l, snk_l->main_group_switch, snk_r->main_group_switch,
-    MG_SYNC_VALUE
-  );
-  register_mg_sync_pair(
-    snk_l, snk_l->alt_group_switch, snk_r->alt_group_switch,
-    MG_SYNC_VALUE
-  );
-  register_mg_sync_pair(
-    snk_l, snk_l->main_group_source, snk_r->main_group_source,
-    MG_SYNC_SOURCE
-  );
-  register_mg_sync_pair(
-    snk_l, snk_l->alt_group_source, snk_r->alt_group_source,
-    MG_SYNC_SOURCE
-  );
-  register_mg_sync_pair(
-    snk_l, snk_l->main_group_trim, snk_r->main_group_trim,
-    MG_SYNC_VALUE
-  );
-  register_mg_sync_pair(
-    snk_l, snk_l->alt_group_trim, snk_r->alt_group_trim,
-    MG_SYNC_VALUE
-  );
+  struct alsa_card *card = snk_l->elem->card;
+
+  for (int g = 0; g < card->monitor_group_count; g++) {
+    struct monitor_group_elems *mg_l = &snk_l->monitor_groups[g];
+    struct monitor_group_elems *mg_r = &snk_r->monitor_groups[g];
+
+    register_mg_sync_pair(snk_l, mg_l->enable, mg_r->enable, MG_SYNC_VALUE);
+    register_mg_sync_pair(snk_l, mg_l->source, mg_r->source, MG_SYNC_SOURCE);
+  }
 }
 
 // Callback when source link state changes
@@ -1308,6 +1373,11 @@ static void src_link_state_changed(struct alsa_elem *elem, void *private) {
   // Recreate mixer widgets when mixer outputs are linked/unlinked
   if (src_l && src_l->port_category == PC_MIX)
     recreate_mixer_widgets(src_l->card);
+
+  // Linked output pairs referencing this source pair need their
+  // right channel's monitor group source remapped
+  if (src_l)
+    resync_monitor_group_sources(src_l->card);
 
   // Rebuild monitor groups grid (source link affects dropdown filtering)
   if (src_l && src_l->card && src_l->card->monitor_groups_grid)
@@ -1554,6 +1624,79 @@ static void create_snk_stereo_link_elems(
   g_free(pair_key);
 }
 
+// Find the device's own stereo link control for the input pair
+// starting at the given channel (e.g. "Line In 1 Link Capture Switch"
+// or "Line In 1-2 Link Capture Switch")
+struct alsa_elem *get_device_link_elem(GPtrArray *elems, int ch) {
+  for (int i = 0; i < elems->len; i++) {
+    struct alsa_elem *elem = g_ptr_array_index(elems, i);
+
+    if (!elem->card)
+      continue;
+    if (!strstr(elem->name, "Link Capture Switch"))
+      continue;
+
+    int from, to;
+    get_two_num_from_string(elem->name, &from, &to);
+    if (from == ch)
+      return elem;
+  }
+
+  return NULL;
+}
+
+// Coupling between the GUI stereo link and the device's own link
+// switch for analogue input pairs. A GUI-linked pair implies the
+// device link is on: linking in the GUI forces the device link on,
+// and turning the device link off unlinks the pair in the GUI.
+struct device_link_data {
+  struct alsa_elem *gui_link;
+  struct alsa_elem *dev_link;
+};
+
+static void gui_link_sync_device(struct alsa_elem *elem, void *private) {
+  struct device_link_data *d = private;
+
+  if (alsa_get_elem_value(d->gui_link) &&
+      !alsa_get_elem_value(d->dev_link))
+    alsa_set_elem_value(d->dev_link, 1);
+}
+
+static void device_link_sync_gui(struct alsa_elem *elem, void *private) {
+  struct device_link_data *d = private;
+
+  if (!alsa_get_elem_value(d->dev_link) &&
+      alsa_get_elem_value(d->gui_link))
+    alsa_set_elem_value(d->gui_link, 0);
+}
+
+static void register_device_link_coupling(
+  struct alsa_card   *card,
+  struct routing_src *src
+) {
+  if (src->port_category != PC_HW || src->hw_type != HW_TYPE_ANALOGUE)
+    return;
+
+  struct alsa_elem *dev_link =
+    get_device_link_elem(card->elems, src->lr_num);
+  if (!dev_link)
+    return;
+
+  struct device_link_data *data = g_malloc(sizeof(*data));
+  data->gui_link = src->link_elem;
+  data->dev_link = dev_link;
+
+  alsa_elem_add_callback(
+    src->link_elem, gui_link_sync_device, data, g_free
+  );
+  alsa_elem_add_callback(
+    dev_link, device_link_sync_gui, data, NULL
+  );
+
+  // establish the invariant for the link state loaded at startup
+  gui_link_sync_device(src->link_elem, data);
+}
+
 // Register callbacks for a source's link and pair name elements
 static void register_src_link_callbacks(
   struct alsa_card   *card,
@@ -1594,6 +1737,8 @@ static void register_src_link_callbacks(
     alsa_elem_add_callback(
       src->enable_elem, src_enable_sync_callback, src, NULL
     );
+
+  register_device_link_coupling(card, src);
 }
 
 // Register callbacks for a sink's link and pair name elements
@@ -1685,6 +1830,26 @@ char *get_snk_pair_display_name(struct routing_snk *snk) {
 
   // Fall back to default pair name (device-specific or constructed)
   return get_snk_default_pair_name(snk_l);
+}
+
+// The name of the source feeding a sink: the pair name when both the
+// sink and the source are linked, the source's own name otherwise, and
+// NULL when the sink isn't connected to a source.
+char *get_snk_source_display_name(struct routing_snk *snk) {
+  struct alsa_card *card = snk->elem->card;
+  int src_idx = snk->effective_source_idx;
+
+  if (src_idx <= 0 || src_idx >= card->routing_srcs->len)
+    return NULL;
+
+  struct routing_src *src = &g_array_index(
+    card->routing_srcs, struct routing_src, src_idx
+  );
+
+  if (is_snk_linked(snk) && is_src_linked(src))
+    return get_src_pair_display_name(src);
+
+  return g_strdup(get_routing_src_display_name(src));
 }
 
 // Get default stereo link state for a pair based on category rules

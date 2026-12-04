@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2022-2025 Geoffrey D. Bennett <g@b4.vu>
+// SPDX-FileCopyrightText: 2022-2026 Geoffrey D. Bennett <g@b4.vu>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <gtk/gtk.h>
@@ -6,6 +6,8 @@
 #include "alsa.h"
 #include "config-helpers.h"
 #include "custom-names.h"
+#include "device-port-names.h"
+#include "hardware.h"
 #include "port-enable.h"
 #include "stereo-link.h"
 #include "widget-drop-down-two-level.h"
@@ -53,16 +55,6 @@ static void cleanup_monitor_group_grid(struct alsa_card *card) {
   card->monitor_group_gains = NULL;
 }
 
-// Structure to track Main/Alt Group controls for one output
-struct group_output_data {
-  struct alsa_elem *main_elem;
-  struct alsa_elem *alt_elem;
-  struct alsa_elem *main_source_elem;
-  struct alsa_elem *alt_source_elem;
-  struct alsa_elem *main_trim_elem;
-  struct alsa_elem *alt_trim_elem;
-};
-
 // Structure to track group output label and its sink
 struct group_output_label_data {
   GtkLabel           *label;
@@ -76,56 +68,21 @@ struct group_enable_data {
   GtkWidget *trim_widget;
 };
 
-// Get Main/Alt Group elements for a given output number (1-based)
-static void get_group_output_elems(
-  struct alsa_card        *card,
-  int                      output_num,
-  struct group_output_data *data
-) {
-  char name[64];
-
-  snprintf(name, sizeof(name), "Main Group Output %d Playback Switch", output_num);
-  data->main_elem = get_elem_by_name(card->elems, name);
-
-  snprintf(name, sizeof(name), "Alt Group Output %d Playback Switch", output_num);
-  data->alt_elem = get_elem_by_name(card->elems, name);
-
-  snprintf(name, sizeof(name), "Main Group Output %d Source Playback Enum", output_num);
-  data->main_source_elem = get_elem_by_name(card->elems, name);
-
-  snprintf(name, sizeof(name), "Alt Group Output %d Source Playback Enum", output_num);
-  data->alt_source_elem = get_elem_by_name(card->elems, name);
-
-  snprintf(name, sizeof(name), "Main Group Output %d Trim Playback Volume", output_num);
-  data->main_trim_elem = get_elem_by_name(card->elems, name);
-
-  snprintf(name, sizeof(name), "Alt Group Output %d Trim Playback Volume", output_num);
-  data->alt_trim_elem = get_elem_by_name(card->elems, name);
+// Whether this sink is an analogue output with monitor group controls
+static int snk_has_monitor_groups(struct routing_snk *snk) {
+  return snk->elem->port_category == PC_HW &&
+         snk->elem->hw_type == HW_TYPE_ANALOGUE &&
+         snk->monitor_groups[0].enable;
 }
 
-// Get the routing sink for an analogue output by number (1-based)
-static struct routing_snk *get_analogue_output_snk(
-  struct alsa_card *card,
-  int               output_num
-) {
-  for (int i = 0; i < card->routing_snks->len; i++) {
-    struct routing_snk *snk = &g_array_index(
-      card->routing_snks, struct routing_snk, i
-    );
-    if (snk->elem->port_category == PC_HW &&
-        snk->elem->hw_type == HW_TYPE_ANALOGUE &&
-        snk->elem->lr_num == output_num) {
-      return snk;
-    }
-  }
-  return NULL;
-}
-
-// Callback when enable checkbox is toggled
+// Callback when enable checkbox is toggled; user_data is the enable
+// elements it sets, two for a tied pair and otherwise one then NULL
 static void enable_checkbox_toggled(GtkCheckButton *button, gpointer user_data) {
-  struct alsa_elem *elem = user_data;
+  struct alsa_elem **elems = user_data;
   gboolean active = gtk_check_button_get_active(button);
-  alsa_set_elem_value(elem, active ? 1 : 0);
+
+  for (int i = 0; i < 2 && elems[i]; i++)
+    alsa_set_elem_value(elems[i], active ? 1 : 0);
 }
 
 // Callback when enable element changes
@@ -167,7 +124,200 @@ static void free_group_output_label_data(void *data) {
   g_free(data);
 }
 
-// Create the Main/Alt Group grid
+// Whether the device applies one trim to both channels of this sink's
+// pair: the ISA C8X does for its headphone outputs
+static int snk_trims_tied(struct routing_snk *snk) {
+  struct alsa_card *card = snk->elem->card;
+
+  if (card->pid != PID_ISA_C8X)
+    return 0;
+
+  const char *name = get_device_port_name(
+    card->pid, PC_HW, HW_TYPE_ANALOGUE, 1, snk->elem->lr_num - 1
+  );
+
+  return name && strncmp(name, "Headphones ", 11) == 0;
+}
+
+static int snk_has_row(struct routing_snk *snk) {
+  return should_display_snk(snk) && is_routing_snk_enabled(snk);
+}
+
+// Create one trim fader over the trims of one output, or of both
+// channels of a tied pair (elem_count 2), tooltipped with the output
+// it belongs to
+static GtkWidget *create_trim_fader(
+  struct alsa_card   *card,
+  struct routing_snk *snk,
+  struct alsa_elem  **elems,
+  int                 elem_count,
+  int                 ganged
+) {
+  GtkWidget *fader = elem_count == 1
+    ? make_gain_alsa_elem(elems[0], 0, WIDGET_GAIN_TAPER_LINEAR, 1, FALSE)
+    : make_stereo_gain_alsa_elem(
+        elems, elem_count, 0, WIDGET_GAIN_TAPER_LINEAR, 1, FALSE
+      );
+  gtk_widget_set_size_request(fader, 40, 80);
+  gtk_widget_set_hexpand(fader, FALSE);
+  gtk_widget_set_valign(fader, GTK_ALIGN_CENTER);
+
+  char *name = elem_count == 1
+    ? get_snk_display_name_formatted(snk)
+    : get_snk_pair_display_name(snk);
+  char *tooltip = ganged
+    ? g_strdup_printf(
+        "%s trim — drag to move the pair together, "
+        "Ctrl+drag for this channel only", name
+      )
+    : g_strdup_printf("%s trim", name);
+  gtk_widget_set_tooltip_text(fader, tooltip);
+  g_free(tooltip);
+  g_free(name);
+
+  card->monitor_group_gains = g_list_prepend(
+    card->monitor_group_gains, fader
+  );
+
+  return fader;
+}
+
+// Make source and trim (either may be NULL) sensitive only while the
+// group enable is on
+static void track_group_enable(
+  struct alsa_card *card,
+  struct alsa_elem *enable,
+  GtkWidget        *source,
+  GtkWidget        *trim
+) {
+  if (!source && !trim)
+    return;
+
+  struct group_enable_data *data = g_malloc(sizeof(*data));
+  data->source_widget = source;
+  data->trim_widget = trim;
+
+  register_mg_callback(
+    card, enable, group_enable_updated, data, free_group_enable_data
+  );
+  group_enable_updated(enable, data);
+}
+
+// Create the widgets for one monitor group of one output row.
+// enable_col is the group's first column; source and trim (when
+// present) follow it.  snk_r is the partner sink when the output is
+// stereo-linked, NULL otherwise.
+static void create_group_cells(
+  struct alsa_card   *card,
+  GtkWidget          *grid,
+  int                 row,
+  int                 enable_col,
+  int                 has_source,
+  int                 has_trim,
+  struct routing_snk *snk,
+  struct routing_snk *snk_r,
+  int                 g
+) {
+  struct monitor_group_elems *elems = &snk->monitor_groups[g];
+  struct monitor_group_elems *elems_r =
+    snk_r ? &snk_r->monitor_groups[g] : NULL;
+  int linked = snk_r != NULL;
+
+  // Source dropdown (create before checkbox so we can track it)
+  GtkWidget *source = NULL;
+  if (elems->source && has_source) {
+    source = make_monitor_group_source_dropdown(
+      elems->source, card, linked
+    );
+    gtk_widget_set_size_request(source, 120, -1);
+    gtk_widget_set_hexpand(source, FALSE);
+    gtk_widget_set_valign(source, GTK_ALIGN_CENTER);
+    gtk_grid_attach(GTK_GRID(grid), source, enable_col + 1, row, 1, 1);
+  }
+
+  // Trim (create before checkbox so we can track it).  A linked pair
+  // gets one fader per channel: trim calibrates each speaker, so the
+  // two channels must be able to differ.  The faders are ganged, so
+  // the pair moves together until Ctrl is held.
+  //
+  // A tied pair has one trim and one enable in the device, so it gets
+  // one fader and one checkbox over both channels; unlinked, they span
+  // both channels' rows, on the first row showing the pair, and the
+  // second row's source follows the shared checkbox.
+  struct routing_snk *tied = snk_trims_tied(snk) ? get_snk_partner(snk) : NULL;
+  struct monitor_group_elems *tied_elems =
+    tied ? &tied->monitor_groups[g] : NULL;
+  struct alsa_elem *tied_trims[2] = {
+    elems->trim, tied_elems ? tied_elems->trim : NULL
+  };
+  int shared_rows = tied && !snk_r && snk_has_row(tied);
+  int follower = shared_rows && !is_snk_left_channel(snk);
+  int tied_rows = shared_rows && !follower ? 2 : 1;
+
+  if (follower) {
+    if (tied_elems->enable)
+      track_group_enable(card, tied_elems->enable, source, NULL);
+    return;
+  }
+
+  GtkWidget *trim = NULL;
+  if (elems->trim && has_trim && tied_trims[1]) {
+    trim = create_trim_fader(card, snk, tied_trims, 2, FALSE);
+    gtk_grid_attach(
+      GTK_GRID(grid), trim, enable_col + 1 + has_source, row, 1, tied_rows
+    );
+  } else if (elems->trim && has_trim) {
+    int ganged = elems_r && elems_r->trim;
+
+    trim = create_trim_fader(card, snk, &elems->trim, 1, ganged);
+
+    if (ganged) {
+      GtkWidget *trim_r = create_trim_fader(
+        card, snk_r, &elems_r->trim, 1, ganged
+      );
+      gang_gain_widgets(trim, trim_r);
+
+      GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+      gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
+      gtk_box_append(GTK_BOX(box), trim);
+      gtk_box_append(GTK_BOX(box), trim_r);
+      trim = box;
+    }
+
+    gtk_grid_attach(
+      GTK_GRID(grid), trim, enable_col + 1 + has_source, row, 1, 1
+    );
+  }
+
+  if (!elems->enable)
+    return;
+
+  GtkWidget *check = gtk_check_button_new();
+  gtk_widget_set_halign(check, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(check, GTK_ALIGN_CENTER);
+
+  struct alsa_elem **enables = g_new0(struct alsa_elem *, 2);
+  enables[0] = elems->enable;
+  enables[1] = tied_elems ? tied_elems->enable : NULL;
+
+  g_signal_connect_data(
+    check, "toggled", G_CALLBACK(enable_checkbox_toggled), enables,
+    (GClosureNotify)g_free, 0
+  );
+
+  register_mg_callback(
+    card, elems->enable, enable_checkbox_updated, check, NULL
+  );
+
+  int value = alsa_get_elem_value(elems->enable);
+  gtk_check_button_set_active(GTK_CHECK_BUTTON(check), value != 0);
+
+  gtk_grid_attach(GTK_GRID(grid), check, enable_col, row, 1, tied_rows);
+
+  track_group_enable(card, elems->enable, source, trim);
+}
+
+// Create the monitor group grid: one column set per group
 static GtkWidget *create_main_alt_group_grid(struct alsa_card *card) {
   GtkWidget *grid = gtk_grid_new();
   gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
@@ -176,103 +326,85 @@ static GtkWidget *create_main_alt_group_grid(struct alsa_card *card) {
   gtk_widget_set_valign(grid, GTK_ALIGN_START);
   gtk_grid_set_row_homogeneous(GTK_GRID(grid), FALSE);
 
-  // Check if source/trim controls exist (check first output)
-  struct group_output_data first_data;
-  get_group_output_elems(card, 1, &first_data);
-  int has_source = first_data.main_source_elem != NULL;
-  int has_trim = first_data.main_trim_elem != NULL;
+  int group_count = card->monitor_group_count;
 
-  // Column layout with separators:
-  // 0: Output label
-  // 1: Separator
-  // 2: Main checkbox
-  // 3: Main Source (if has_source)
-  // 4: Main Trim (if has_trim)
-  // 5: Separator
-  // 6: Alt checkbox
-  // 7: Alt Source (if has_source)
-  // 8: Alt Trim (if has_trim)
-  int sep1_col = 1;
-  int main_col = 2;
-  int main_source_col = has_source ? 3 : -1;
-  int main_trim_col = has_trim ? (has_source ? 4 : 3) : -1;
-  int sep2_col = 2 + 1 + (has_source ? 1 : 0) + (has_trim ? 1 : 0);
-  int alt_col = sep2_col + 1;
-  int alt_source_col = has_source ? alt_col + 1 : -1;
-  int alt_trim_col = has_trim ? alt_col + 1 + (has_source ? 1 : 0) : -1;
+  // Check if source/trim controls exist (check first grouped output)
+  int has_source = 0;
+  int has_trim = 0;
+  for (int i = 0; i < card->routing_snks->len; i++) {
+    struct routing_snk *snk = &g_array_index(
+      card->routing_snks, struct routing_snk, i
+    );
 
-  // Calculate column spans for Main and Alt headers
-  int main_span = 1 + (has_source ? 1 : 0) + (has_trim ? 1 : 0);
-  int alt_span = main_span;
-
-  // Row 0: Main group headers
-  GtkWidget *main_header = gtk_label_new(NULL);
-  gtk_label_set_markup(GTK_LABEL(main_header), "<b>Main</b>");
-  gtk_widget_set_halign(main_header, GTK_ALIGN_CENTER);
-  gtk_grid_attach(GTK_GRID(grid), main_header, main_col, 0, main_span, 1);
-
-  GtkWidget *alt_header = gtk_label_new(NULL);
-  gtk_label_set_markup(GTK_LABEL(alt_header), "<b>Alt</b>");
-  gtk_widget_set_halign(alt_header, GTK_ALIGN_CENTER);
-  gtk_grid_attach(GTK_GRID(grid), alt_header, alt_col, 0, alt_span, 1);
-
-  // Row 1: Sub-headings for columns
-  GtkWidget *main_enable_label = gtk_label_new("Enable");
-  gtk_widget_add_css_class(main_enable_label, "dim-label");
-  gtk_grid_attach(GTK_GRID(grid), main_enable_label, main_col, 1, 1, 1);
-
-  if (has_source) {
-    GtkWidget *main_source_label = gtk_label_new("Source");
-    gtk_widget_add_css_class(main_source_label, "dim-label");
-    gtk_grid_attach(GTK_GRID(grid), main_source_label, main_source_col, 1, 1, 1);
-  }
-
-  if (has_trim) {
-    GtkWidget *main_trim_label = gtk_label_new("Trim");
-    gtk_widget_add_css_class(main_trim_label, "dim-label");
-    gtk_grid_attach(GTK_GRID(grid), main_trim_label, main_trim_col, 1, 1, 1);
-  }
-
-  GtkWidget *alt_enable_label = gtk_label_new("Enable");
-  gtk_widget_add_css_class(alt_enable_label, "dim-label");
-  gtk_grid_attach(GTK_GRID(grid), alt_enable_label, alt_col, 1, 1, 1);
-
-  if (has_source) {
-    GtkWidget *alt_source_label = gtk_label_new("Source");
-    gtk_widget_add_css_class(alt_source_label, "dim-label");
-    gtk_grid_attach(GTK_GRID(grid), alt_source_label, alt_source_col, 1, 1, 1);
-  }
-
-  if (has_trim) {
-    GtkWidget *alt_trim_label = gtk_label_new("Trim");
-    gtk_widget_add_css_class(alt_trim_label, "dim-label");
-    gtk_grid_attach(GTK_GRID(grid), alt_trim_label, alt_trim_col, 1, 1, 1);
-  }
-
-  // Add rows for each output (starting after 2 header rows)
-  int row = 2;
-  for (int i = 1; ; i++) {
-    struct group_output_data data;
-    get_group_output_elems(card, i, &data);
-
-    // Stop when no more outputs exist
-    if (!data.main_elem && !data.alt_elem)
-      break;
-
-    // Skip hidden or right-channel-of-linked-pair sinks
-    struct routing_snk *snk = get_analogue_output_snk(card, i);
-    if (snk && (!should_display_snk(snk) ||
-                !is_routing_snk_enabled(snk)))
+    if (!snk_has_monitor_groups(snk))
       continue;
 
-    int linked = snk && is_snk_linked(snk);
+    has_source = snk->monitor_groups[0].source != NULL;
+    has_trim = snk->monitor_groups[0].trim != NULL;
+    break;
+  }
+
+  // Column layout: 0 is the output label, then per group a separator
+  // followed by Enable [Source] [Trim]
+  int group_width = 1 + has_source + has_trim;
+
+  for (int g = 0; g < group_count; g++) {
+    int enable_col = 2 + g * (group_width + 1);
+
+    // Row 0: group header
+    GtkWidget *header = gtk_label_new(NULL);
+    char *markup = g_markup_printf_escaped(
+      "<b>%s</b>", card->monitor_group_names[g]
+    );
+    gtk_label_set_markup(GTK_LABEL(header), markup);
+    g_free(markup);
+    gtk_widget_set_halign(header, GTK_ALIGN_CENTER);
+    gtk_grid_attach(
+      GTK_GRID(grid), header, enable_col, 0, group_width, 1
+    );
+
+    // Row 1: sub-headings
+    GtkWidget *enable_label = gtk_label_new("Enable");
+    gtk_widget_add_css_class(enable_label, "dim-label");
+    gtk_grid_attach(GTK_GRID(grid), enable_label, enable_col, 1, 1, 1);
+
+    if (has_source) {
+      GtkWidget *source_label = gtk_label_new("Source");
+      gtk_widget_add_css_class(source_label, "dim-label");
+      gtk_grid_attach(
+        GTK_GRID(grid), source_label, enable_col + 1, 1, 1, 1
+      );
+    }
+
+    if (has_trim) {
+      GtkWidget *trim_label = gtk_label_new("Trim");
+      gtk_widget_add_css_class(trim_label, "dim-label");
+      gtk_grid_attach(
+        GTK_GRID(grid), trim_label, enable_col + 1 + has_source, 1, 1, 1
+      );
+    }
+  }
+
+  // Add rows for each grouped output (starting after 2 header rows)
+  int row = 2;
+  for (int i = 0; i < card->routing_snks->len; i++) {
+    struct routing_snk *snk = &g_array_index(
+      card->routing_snks, struct routing_snk, i
+    );
+
+    if (!snk_has_monitor_groups(snk))
+      continue;
+
+    // Skip hidden or right-channel-of-linked-pair sinks
+    if (!should_display_snk(snk) || !is_routing_snk_enabled(snk))
+      continue;
+
+    int linked = is_snk_linked(snk);
 
     // Row label — use pair name when linked, otherwise single name
-    char *label_text;
-    if (linked)
-      label_text = get_snk_pair_display_name(snk);
-    else
-      label_text = snk ? get_snk_display_name_formatted(snk) : g_strdup("");
+    char *label_text = linked
+      ? get_snk_pair_display_name(snk)
+      : get_snk_display_name_formatted(snk);
 
     GtkWidget *label = gtk_label_new(label_text);
     g_free(label_text);
@@ -281,235 +413,55 @@ static GtkWidget *create_main_alt_group_grid(struct alsa_card *card) {
     gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
 
     // Register callbacks to update label when name changes
-    if (snk) {
-      if (snk->custom_name_elem) {
-        struct group_output_label_data *label_data =
-          g_malloc(sizeof(struct group_output_label_data));
-        label_data->label = GTK_LABEL(label);
-        label_data->snk = snk;
-
-        register_mg_callback(
-          card, snk->custom_name_elem,
-          group_output_label_updated,
-          label_data, free_group_output_label_data
-        );
-      }
-
-      // Also update label when pair name changes (for linked pairs)
-      struct alsa_elem *pair_elem = get_snk_pair_name_elem(snk);
-      if (pair_elem) {
-        struct group_output_label_data *pair_label_data =
-          g_malloc(sizeof(struct group_output_label_data));
-        pair_label_data->label = GTK_LABEL(label);
-        pair_label_data->snk = snk;
-
-        register_mg_callback(
-          card, pair_elem,
-          group_output_label_updated,
-          pair_label_data, free_group_output_label_data
-        );
-      }
-    }
-
-    // When linked, get the right channel data for stereo trim
-    struct group_output_data data_r = {0};
-    if (linked) {
-      struct routing_snk *snk_r = get_snk_partner(snk);
-      if (snk_r)
-        get_group_output_elems(card, snk_r->elem->lr_num, &data_r);
-    }
-
-    // Main Source dropdown (create before checkbox so we can track it)
-    GtkWidget *main_source = NULL;
-    if (data.main_source_elem && main_source_col >= 0) {
-      main_source = make_monitor_group_source_dropdown(
-        data.main_source_elem, card, linked
-      );
-      gtk_widget_set_size_request(main_source, 120, -1);
-      gtk_widget_set_hexpand(main_source, FALSE);
-      gtk_widget_set_valign(main_source, GTK_ALIGN_CENTER);
-      gtk_grid_attach(
-        GTK_GRID(grid), main_source, main_source_col, row, 1, 1
-      );
-    }
-
-    // Main Trim (create before checkbox so we can track it)
-    GtkWidget *main_trim = NULL;
-    if (data.main_trim_elem && main_trim_col >= 0) {
-      if (linked && data_r.main_trim_elem) {
-        struct alsa_elem *elems[] = {
-          data.main_trim_elem, data_r.main_trim_elem
-        };
-        main_trim = make_stereo_gain_alsa_elem(
-          elems, 2, 0, WIDGET_GAIN_TAPER_LINEAR, 1, FALSE
-        );
-      } else {
-        main_trim = make_gain_alsa_elem(
-          data.main_trim_elem,
-          0, WIDGET_GAIN_TAPER_LINEAR, 1, FALSE
-        );
-      }
-      gtk_widget_set_size_request(main_trim, 40, 80);
-      gtk_widget_set_hexpand(main_trim, FALSE);
-      gtk_widget_set_valign(main_trim, GTK_ALIGN_CENTER);
-      gtk_grid_attach(
-        GTK_GRID(grid), main_trim, main_trim_col, row, 1, 1
-      );
-      card->monitor_group_gains = g_list_prepend(
-        card->monitor_group_gains, main_trim
-      );
-    }
-
-    // Main checkbox
-    if (data.main_elem) {
-      GtkWidget *main_check = gtk_check_button_new();
-      gtk_widget_set_halign(main_check, GTK_ALIGN_CENTER);
-      gtk_widget_set_valign(main_check, GTK_ALIGN_CENTER);
-
-      g_signal_connect(
-        main_check,
-        "toggled",
-        G_CALLBACK(enable_checkbox_toggled),
-        data.main_elem
-      );
+    if (snk->custom_name_elem) {
+      struct group_output_label_data *label_data =
+        g_malloc(sizeof(struct group_output_label_data));
+      label_data->label = GTK_LABEL(label);
+      label_data->snk = snk;
 
       register_mg_callback(
-        card, data.main_elem,
-        enable_checkbox_updated, main_check, NULL
-      );
-
-      int value = alsa_get_elem_value(data.main_elem);
-      gtk_check_button_set_active(
-        GTK_CHECK_BUTTON(main_check), value != 0
-      );
-
-      gtk_grid_attach(
-        GTK_GRID(grid), main_check, main_col, row, 1, 1
-      );
-
-      // Register callback to enable/disable source and trim
-      if (main_source || main_trim) {
-        struct group_enable_data *enable_data =
-          g_malloc(sizeof(struct group_enable_data));
-        enable_data->source_widget = main_source;
-        enable_data->trim_widget = main_trim;
-
-        register_mg_callback(
-          card, data.main_elem,
-          group_enable_updated,
-          enable_data, free_group_enable_data
-        );
-
-        if (main_source)
-          gtk_widget_set_sensitive(main_source, value != 0);
-        if (main_trim)
-          gtk_widget_set_sensitive(main_trim, value != 0);
-      }
-    }
-
-    // Alt Source dropdown (create before checkbox so we can track it)
-    GtkWidget *alt_source = NULL;
-    if (data.alt_source_elem && alt_source_col >= 0) {
-      alt_source = make_monitor_group_source_dropdown(
-        data.alt_source_elem, card, linked
-      );
-      gtk_widget_set_size_request(alt_source, 120, -1);
-      gtk_widget_set_hexpand(alt_source, FALSE);
-      gtk_widget_set_valign(alt_source, GTK_ALIGN_CENTER);
-      gtk_grid_attach(
-        GTK_GRID(grid), alt_source, alt_source_col, row, 1, 1
+        card, snk->custom_name_elem,
+        group_output_label_updated,
+        label_data, free_group_output_label_data
       );
     }
 
-    // Alt Trim (create before checkbox so we can track it)
-    GtkWidget *alt_trim = NULL;
-    if (data.alt_trim_elem && alt_trim_col >= 0) {
-      if (linked && data_r.alt_trim_elem) {
-        struct alsa_elem *elems[] = {
-          data.alt_trim_elem, data_r.alt_trim_elem
-        };
-        alt_trim = make_stereo_gain_alsa_elem(
-          elems, 2, 0, WIDGET_GAIN_TAPER_LINEAR, 1, FALSE
-        );
-      } else {
-        alt_trim = make_gain_alsa_elem(
-          data.alt_trim_elem,
-          0, WIDGET_GAIN_TAPER_LINEAR, 1, FALSE
-        );
-      }
-      gtk_widget_set_size_request(alt_trim, 40, 80);
-      gtk_widget_set_hexpand(alt_trim, FALSE);
-      gtk_widget_set_valign(alt_trim, GTK_ALIGN_CENTER);
-      gtk_grid_attach(
-        GTK_GRID(grid), alt_trim, alt_trim_col, row, 1, 1
-      );
-      card->monitor_group_gains = g_list_prepend(
-        card->monitor_group_gains, alt_trim
-      );
-    }
-
-    // Alt checkbox
-    if (data.alt_elem) {
-      GtkWidget *alt_check = gtk_check_button_new();
-      gtk_widget_set_halign(alt_check, GTK_ALIGN_CENTER);
-      gtk_widget_set_valign(alt_check, GTK_ALIGN_CENTER);
-
-      g_signal_connect(
-        alt_check,
-        "toggled",
-        G_CALLBACK(enable_checkbox_toggled),
-        data.alt_elem
-      );
+    // Also update label when pair name changes (for linked pairs)
+    struct alsa_elem *pair_elem = get_snk_pair_name_elem(snk);
+    if (pair_elem) {
+      struct group_output_label_data *pair_label_data =
+        g_malloc(sizeof(struct group_output_label_data));
+      pair_label_data->label = GTK_LABEL(label);
+      pair_label_data->snk = snk;
 
       register_mg_callback(
-        card, data.alt_elem,
-        enable_checkbox_updated, alt_check, NULL
+        card, pair_elem,
+        group_output_label_updated,
+        pair_label_data, free_group_output_label_data
       );
-
-      int value = alsa_get_elem_value(data.alt_elem);
-      gtk_check_button_set_active(
-        GTK_CHECK_BUTTON(alt_check), value != 0
-      );
-
-      gtk_grid_attach(
-        GTK_GRID(grid), alt_check, alt_col, row, 1, 1
-      );
-
-      // Register callback to enable/disable source and trim
-      if (alt_source || alt_trim) {
-        struct group_enable_data *enable_data =
-          g_malloc(sizeof(struct group_enable_data));
-        enable_data->source_widget = alt_source;
-        enable_data->trim_widget = alt_trim;
-
-        register_mg_callback(
-          card, data.alt_elem,
-          group_enable_updated,
-          enable_data, free_group_enable_data
-        );
-
-        if (alt_source)
-          gtk_widget_set_sensitive(alt_source, value != 0);
-        if (alt_trim)
-          gtk_widget_set_sensitive(alt_trim, value != 0);
-      }
     }
+
+    // When linked, the partner provides the right channel elements
+    struct routing_snk *snk_r = linked ? get_snk_partner(snk) : NULL;
+
+    for (int g = 0; g < group_count; g++)
+      create_group_cells(
+        card, grid, row, 2 + g * (group_width + 1),
+        has_source, has_trim, snk, snk_r, g
+      );
 
     row++;
   }
 
   // Add vertical separators spanning all data rows
-  int total_rows = row;
-
-  GtkWidget *sep1 = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
-  gtk_widget_set_margin_start(sep1, 10);
-  gtk_widget_set_margin_end(sep1, 10);
-  gtk_grid_attach(GTK_GRID(grid), sep1, sep1_col, 0, 1, total_rows);
-
-  GtkWidget *sep2 = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
-  gtk_widget_set_margin_start(sep2, 10);
-  gtk_widget_set_margin_end(sep2, 10);
-  gtk_grid_attach(GTK_GRID(grid), sep2, sep2_col, 0, 1, total_rows);
+  for (int g = 0; g < group_count; g++) {
+    GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+    gtk_widget_set_margin_start(sep, 10);
+    gtk_widget_set_margin_end(sep, 10);
+    gtk_grid_attach(
+      GTK_GRID(grid), sep, 1 + g * (group_width + 1), 0, 1, row
+    );
+  }
 
   return grid;
 }
@@ -518,17 +470,39 @@ void add_monitor_groups_tab(GtkWidget *notebook, struct alsa_card *card) {
   if (!get_elem_by_prefix(card->elems, "Main Group Output"))
     return;
 
+  // The group grid is built by walking the sinks, which a device
+  // without a routing matrix does not have
+  if (!card->routing_snks)
+    return;
+
   GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
   gtk_widget_set_margin_start(content, 20);
   gtk_widget_set_margin_end(content, 20);
   gtk_widget_set_margin_top(content, 20);
   gtk_widget_set_margin_bottom(content, 20);
 
-  gtk_box_append(GTK_BOX(content), config_help_label(
-    "Monitor groups let you organise your outputs into Main and "
-    "Alt sets.\n"
-    "Switch between them using the Alt button on your interface "
-    "or the toggle in the main window.\n"
+  // e.g. "Main and Alt" or "Main, Alt 1, and Alt 2"
+  GString *group_list = g_string_new(NULL);
+  for (int g = 0; g < card->monitor_group_count; g++) {
+    if (g)
+      g_string_append(
+        group_list,
+        g < card->monitor_group_count - 1 ? ", "
+          : card->monitor_group_count > 2 ? ", and "
+          : " and "
+      );
+    g_string_append(group_list, card->monitor_group_names[g]);
+  }
+
+  const char *switch_text = card->monitor_group_count > 2
+    ? "Switch between them using the Main/Alt buttons on your "
+      "interface or the Monitor Group selector in the main window.\n"
+    : "Switch between them using the Alt button on your interface "
+      "or the toggle in the main window.\n";
+
+  char *help_text = g_strdup_printf(
+    "Monitor groups let you organise your outputs into %s sets.\n"
+    "%s"
     "The main volume knob controls the enabled group; use Trim "
     "for per-output level calibration.\n\n"
     "Examples:\n"
@@ -537,8 +511,13 @@ void add_monitor_groups_tab(GtkWidget *notebook, struct alsa_card *card) {
     "  \xe2\x80\xa2 Create a surround setup with all speakers in one "
     "group\n"
     "  \xe2\x80\xa2 Quick DAW/Direct monitoring switch by assigning "
-    "same output to both groups with different sources"
-  ));
+    "same output to multiple groups with different sources",
+    group_list->str, switch_text
+  );
+  g_string_free(group_list, TRUE);
+
+  gtk_box_append(GTK_BOX(content), config_help_label(help_text));
+  g_free(help_text);
 
   GtkWidget *grid = create_main_alt_group_grid(card);
   gtk_box_append(GTK_BOX(content), grid);

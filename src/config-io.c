@@ -8,8 +8,11 @@
 #include "custom-names.h"
 #include "device-port-names.h"
 #include "stereo-link.h"
+#include "widget-boolean.h"
 #include "widget-text-entry.h"
 #include "window-configuration.h"
+#include "window-geometry.h"
+#include "autogain-hold.h"
 #include "config-io.h"
 
 // Key for I/O sub-tab persistence
@@ -335,27 +338,56 @@ static GtkWidget *create_link_button(struct alsa_elem *link_elem) {
   g_signal_connect(link_button, "toggled",
     G_CALLBACK(link_button_toggled), link_elem);
   alsa_elem_add_callback(link_elem, link_button_updated, link_button, NULL);
+  autogain_hold_gui_control(link_button, link_elem->card, link_elem);
 
   int value = alsa_get_elem_value(link_elem);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(link_button), value != 0);
   update_link_button_appearance(GTK_TOGGLE_BUTTON(link_button));
 
+  widget_doc_register(link_button, link_elem);
+
   return link_button;
 }
+
+// The widgets of a port row. The link button spans both rows of a
+// pair; the rest hold either the individual channel widgets or the
+// pair widgets, whichever the link state calls for.
+enum port_col {
+  PORT_COL_LINK,
+  PORT_COL_ENABLE,
+  PORT_COL_HW_VOL,
+  PORT_COL_LABEL,
+  PORT_COL_ENTRY,
+  PORT_COL_COUNT
+};
+
+// Grid column of each widget of a port row
+static const int port_row_cols[PORT_COL_COUNT] = {
+  [PORT_COL_LINK]    = 0,
+  [PORT_COL_ENABLE]  = 1,
+  [PORT_COL_HW_VOL]  = 2,
+  [PORT_COL_LABEL]   = 3,
+  [PORT_COL_ENTRY]   = 4
+};
+
+// Fixed mixer input rows have no link button, no hardware volume
+// button, and no name entry, so their columns close up. An empty
+// column between two occupied ones would still take up the grid's
+// column spacing.
+static const int fixed_mixer_row_cols[PORT_COL_COUNT] = {
+  [PORT_COL_LINK]    = -1,
+  [PORT_COL_ENABLE]  = 0,
+  [PORT_COL_HW_VOL]  = -1,
+  [PORT_COL_LABEL]   = 1,
+  [PORT_COL_ENTRY]   = -1
+};
 
 // Structure to track widgets for a linkable pair (for visibility toggling)
 // When linked: show pair widgets, hide individual channel widgets
 // When unlinked: show individual channel widgets, hide pair widgets
 struct pair_visibility_data {
-  GtkWidget *ch1_enable;   // First channel enable checkbox
-  GtkWidget *ch1_label;    // First channel label
-  GtkWidget *ch1_entry;    // First channel name entry
-  GtkWidget *ch2_enable;   // Second channel enable checkbox
-  GtkWidget *ch2_label;    // Second channel label
-  GtkWidget *ch2_entry;    // Second channel name entry
-  GtkWidget *pair_enable;  // Pair enable checkbox (spans both rows)
-  GtkWidget *pair_label;   // Pair label (spans both rows)
-  GtkWidget *pair_entry;   // Pair name entry (spans both rows)
+  GtkWidget *ch[2][PORT_COL_COUNT];  // Individual channel widgets
+  GtkWidget *pair[PORT_COL_COUNT];   // Pair widgets (span both rows)
 
   // For mixer/DSP input pairs: data to update pair label text on link change
   struct alsa_card   *card;
@@ -365,27 +397,40 @@ struct pair_visibility_data {
 
 // Set visibility for pair widgets based on linked state
 static void set_pair_visibility(struct pair_visibility_data *pv, int linked) {
-  // Individual channels: hidden when linked, shown when unlinked
-  if (pv->ch1_enable)
-    gtk_widget_set_visible(pv->ch1_enable, !linked);
-  if (pv->ch1_label)
-    gtk_widget_set_visible(pv->ch1_label, !linked);
-  if (pv->ch1_entry)
-    gtk_widget_set_visible(pv->ch1_entry, !linked);
-  if (pv->ch2_enable)
-    gtk_widget_set_visible(pv->ch2_enable, !linked);
-  if (pv->ch2_label)
-    gtk_widget_set_visible(pv->ch2_label, !linked);
-  if (pv->ch2_entry)
-    gtk_widget_set_visible(pv->ch2_entry, !linked);
+  for (int col = 0; col < PORT_COL_COUNT; col++) {
+    // Individual channels: hidden when linked, shown when unlinked
+    for (int c = 0; c < 2; c++)
+      if (pv->ch[c][col])
+        gtk_widget_set_visible(pv->ch[c][col], !linked);
 
-  // Pair widgets: shown when linked, hidden when unlinked
-  if (pv->pair_enable)
-    gtk_widget_set_visible(pv->pair_enable, linked);
-  if (pv->pair_label)
-    gtk_widget_set_visible(pv->pair_label, linked);
-  if (pv->pair_entry)
-    gtk_widget_set_visible(pv->pair_entry, linked);
+    // Pair widgets: shown when linked, hidden when unlinked
+    if (pv->pair[col])
+      gtk_widget_set_visible(pv->pair[col], linked);
+  }
+}
+
+// Attach the widgets of one row of a port grid, skipping those the
+// row doesn't use. cols gives each widget's grid column. height is 2
+// for the pair widgets spanning both rows of a pair, which are
+// centred across them.
+static void attach_port_row(
+  GtkWidget  *grid,
+  GtkWidget **widgets,
+  const int  *cols,
+  int         row,
+  int         height
+) {
+  for (int col = 0; col < PORT_COL_COUNT; col++) {
+    if (!widgets[col] || cols[col] < 0)
+      continue;
+
+    if (height > 1)
+      gtk_widget_set_valign(widgets[col], GTK_ALIGN_CENTER);
+
+    gtk_grid_attach(
+      GTK_GRID(grid), widgets[col], cols[col], row, 1, height
+    );
+  }
 }
 
 // Callback when link state changes - update widget visibility and label
@@ -417,13 +462,44 @@ static GtkWidget *create_enable_checkbox(struct alsa_elem *enable_elem) {
   int value = alsa_get_elem_value(enable_elem);
   gtk_check_button_set_active(GTK_CHECK_BUTTON(checkbox), value != 0);
 
+  widget_doc_register(checkbox, enable_elem);
+
   return checkbox;
+}
+
+// The hardware volume knob element of an analogue output, or NULL for
+// any other port
+static struct alsa_elem *get_snk_hw_vol_elem(struct routing_snk *snk) {
+  struct alsa_elem *elem = snk->elem;
+
+  if (elem->port_category != PC_HW || elem->hw_type != HW_TYPE_ANALOGUE)
+    return NULL;
+
+  return get_hw_vol_elem(elem->card, elem->lr_num);
+}
+
+// Create the button putting an analogue output under the control of
+// the hardware volume knob
+static GtkWidget *create_hw_vol_button(struct alsa_elem *hw_vol_elem) {
+  GtkWidget *button =
+    make_boolean_alsa_elem(hw_vol_elem, "*speaker", "*speaker");
+
+  gtk_widget_add_css_class(button, "hw-vol");
+  gtk_widget_set_halign(button, GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text(
+    button,
+    "Take this output’s volume from the hardware volume knob, rather "
+    "than from its own volume control in the main window."
+  );
+
+  return button;
 }
 
 // Pre-extracted channel info for add_pair_to_grid
 struct pair_channel_info {
   struct alsa_elem *enable_elem;
   struct alsa_elem *custom_name_elem;
+  struct alsa_elem *hw_vol_elem;
   char             *generic_name;   // freed by add_pair_to_grid
   const char       *placeholder;    // device port name, not freed
 };
@@ -432,6 +508,7 @@ struct pair_channel_info {
 struct pair_grid_info {
   struct alsa_elem       *link_elem;
   int                     linked;
+
   struct alsa_elem       *pair_name_elem;
   char                   *pair_label_text;   // freed by add_pair_to_grid
   char                   *pair_placeholder;  // freed by add_pair_to_grid
@@ -446,78 +523,65 @@ static int add_pair_to_grid(
   struct pair_grid_info       *info,
   struct column_checkbox_data *col_data
 ) {
-  // Link button at column 0, spanning 2 rows
+  struct pair_visibility_data *pv =
+    g_malloc0(sizeof(struct pair_visibility_data));
+
+  // Link button spanning 2 rows, shown whatever the link state
   GtkWidget *link_button = create_link_button(info->link_elem);
-  gtk_grid_attach(GTK_GRID(grid), link_button, 0, row, 1, 2);
+  gtk_grid_attach(
+    GTK_GRID(grid), link_button, port_row_cols[PORT_COL_LINK], row, 1, 2
+  );
 
   // Per-channel widgets (individual view)
-  GtkWidget *ch_enable[2] = {0};
-  GtkWidget *ch_label[2] = {0};
-  GtkWidget *ch_entry[2] = {0};
-
   for (int c = 0; c < 2; c++) {
     struct pair_channel_info *ch = &info->ch[c];
-    int r = row + c;
 
-    ch_enable[c] = create_enable_checkbox(ch->enable_elem);
-    if (ch_enable[c])
-      gtk_grid_attach(GTK_GRID(grid), ch_enable[c], 1, r, 1, 1);
+    pv->ch[c][PORT_COL_ENABLE] = create_enable_checkbox(ch->enable_elem);
 
-    ch_label[c] = gtk_label_new(ch->generic_name);
-    gtk_widget_set_halign(ch_label[c], GTK_ALIGN_START);
-    gtk_grid_attach(GTK_GRID(grid), ch_label[c], 2, r, 1, 1);
+    pv->ch[c][PORT_COL_LABEL] = gtk_label_new(ch->generic_name);
+    gtk_widget_set_halign(pv->ch[c][PORT_COL_LABEL], GTK_ALIGN_START);
     g_free(ch->generic_name);
 
     if (ch->custom_name_elem) {
-      ch_entry[c] = make_text_entry_alsa_elem(ch->custom_name_elem);
-      gtk_widget_set_hexpand(ch_entry[c], TRUE);
+      GtkWidget *entry = make_text_entry_alsa_elem(ch->custom_name_elem);
+      gtk_widget_set_hexpand(entry, TRUE);
       if (ch->placeholder && *ch->placeholder)
-        gtk_entry_set_placeholder_text(
-          GTK_ENTRY(ch_entry[c]), ch->placeholder
-        );
-      gtk_grid_attach(GTK_GRID(grid), ch_entry[c], 3, r, 1, 1);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(entry), ch->placeholder);
+      pv->ch[c][PORT_COL_ENTRY] = entry;
     }
+
+    if (ch->hw_vol_elem)
+      pv->ch[c][PORT_COL_HW_VOL] = create_hw_vol_button(ch->hw_vol_elem);
+
+    attach_port_row(grid, pv->ch[c], port_row_cols, row + c, 1);
   }
 
   // Pair widgets (spanning both rows, shown when linked)
-  GtkWidget *pair_enable =
+  pv->pair[PORT_COL_ENABLE] =
     create_enable_checkbox(info->ch[0].enable_elem);
-  if (pair_enable) {
-    gtk_widget_set_valign(pair_enable, GTK_ALIGN_CENTER);
-    gtk_grid_attach(GTK_GRID(grid), pair_enable, 1, row, 1, 2);
-  }
 
-  GtkWidget *pair_label = gtk_label_new(info->pair_label_text);
+  pv->pair[PORT_COL_LABEL] = gtk_label_new(info->pair_label_text);
   g_free(info->pair_label_text);
-  gtk_widget_set_halign(pair_label, GTK_ALIGN_START);
-  gtk_widget_set_valign(pair_label, GTK_ALIGN_CENTER);
-  gtk_grid_attach(GTK_GRID(grid), pair_label, 2, row, 1, 2);
+  gtk_widget_set_halign(pv->pair[PORT_COL_LABEL], GTK_ALIGN_START);
 
-  GtkWidget *pair_entry = NULL;
   if (info->pair_name_elem) {
-    pair_entry = make_text_entry_alsa_elem(info->pair_name_elem);
+    GtkWidget *entry = make_text_entry_alsa_elem(info->pair_name_elem);
     if (info->pair_placeholder)
       gtk_entry_set_placeholder_text(
-        GTK_ENTRY(pair_entry), info->pair_placeholder
+        GTK_ENTRY(entry), info->pair_placeholder
       );
-    gtk_widget_set_hexpand(pair_entry, TRUE);
-    gtk_widget_set_valign(pair_entry, GTK_ALIGN_CENTER);
-    gtk_grid_attach(GTK_GRID(grid), pair_entry, 3, row, 1, 2);
+    gtk_widget_set_hexpand(entry, TRUE);
+    pv->pair[PORT_COL_ENTRY] = entry;
   }
   g_free(info->pair_placeholder);
 
-  // Setup visibility toggling
-  struct pair_visibility_data *pv =
-    g_malloc0(sizeof(struct pair_visibility_data));
-  pv->ch1_enable = ch_enable[0];
-  pv->ch1_label = ch_label[0];
-  pv->ch1_entry = ch_entry[0];
-  pv->ch2_enable = ch_enable[1];
-  pv->ch2_label = ch_label[1];
-  pv->ch2_entry = ch_entry[1];
-  pv->pair_enable = pair_enable;
-  pv->pair_label = pair_label;
-  pv->pair_entry = pair_entry;
+  // The pair's button writes the left channel's element; the right
+  // channel follows it while the pair is linked
+  if (info->ch[0].hw_vol_elem)
+    pv->pair[PORT_COL_HW_VOL] =
+      create_hw_vol_button(info->ch[0].hw_vol_elem);
+
+  attach_port_row(grid, pv->pair, port_row_cols, row, 2);
 
   set_pair_visibility(pv, info->linked);
   alsa_elem_add_callback(
@@ -594,6 +658,7 @@ static void fill_snk_pair_info(
     struct alsa_elem *elem = snks[c]->elem;
     info->ch[c].enable_elem = snks[c]->enable_elem;
     info->ch[c].custom_name_elem = snks[c]->custom_name_elem;
+    info->ch[c].hw_vol_elem = get_snk_hw_vol_elem(snks[c]);
     info->ch[c].generic_name = get_snk_generic_name(snks[c]);
     info->ch[c].placeholder = get_device_port_name(
       elem->card->pid, elem->port_category,
@@ -905,32 +970,28 @@ static int add_mixer_snk_pair_to_grid(
   struct alsa_elem *link_elem = get_snk_link_elem(snk_left);
   int linked = is_snk_linked(snk_left);
 
-  // Link button at column 0, spanning 2 rows
+  struct pair_visibility_data *pv =
+    g_malloc0(sizeof(struct pair_visibility_data));
+
+  // Link button spanning 2 rows, shown whatever the link state
   GtkWidget *link_button = create_link_button(link_elem);
-  gtk_grid_attach(GTK_GRID(grid), link_button, 0, row, 1, 2);
+  gtk_grid_attach(
+    GTK_GRID(grid), link_button, port_row_cols[PORT_COL_LINK], row, 1, 2
+  );
 
-  // Individual channel 1 widgets
-  GtkWidget *ch1_enable = create_enable_checkbox(snk_left->enable_elem);
-  if (ch1_enable)
-    gtk_grid_attach(GTK_GRID(grid), ch1_enable, 1, row, 1, 1);
+  // Individual channel widgets
+  struct routing_snk *snks[2] = { snk_left, snk_right };
 
-  GtkWidget *ch1_label = create_mixer_input_label(card, snk_left);
-  gtk_grid_attach(GTK_GRID(grid), ch1_label, 2, row, 1, 1);
+  for (int c = 0; c < 2; c++) {
+    pv->ch[c][PORT_COL_ENABLE] =
+      create_enable_checkbox(snks[c]->enable_elem);
+    pv->ch[c][PORT_COL_LABEL] = create_mixer_input_label(card, snks[c]);
 
-  // Individual channel 2 widgets
-  GtkWidget *ch2_enable = create_enable_checkbox(snk_right->enable_elem);
-  if (ch2_enable)
-    gtk_grid_attach(GTK_GRID(grid), ch2_enable, 1, row + 1, 1, 1);
-
-  GtkWidget *ch2_label = create_mixer_input_label(card, snk_right);
-  gtk_grid_attach(GTK_GRID(grid), ch2_label, 2, row + 1, 1, 1);
+    attach_port_row(grid, pv->ch[c], port_row_cols, row + c, 1);
+  }
 
   // Pair widgets (spanning both rows)
-  GtkWidget *pair_enable = create_enable_checkbox(snk_left->enable_elem);
-  if (pair_enable) {
-    gtk_widget_set_valign(pair_enable, GTK_ALIGN_CENTER);
-    gtk_grid_attach(GTK_GRID(grid), pair_enable, 1, row, 1, 2);
-  }
+  pv->pair[PORT_COL_ENABLE] = create_enable_checkbox(snk_left->enable_elem);
 
   // Pair label shows "Mixer X–Y - Source L / Source R"
   char *pair_label_text = get_mixer_input_pair_label_text(
@@ -939,8 +1000,9 @@ static int add_mixer_snk_pair_to_grid(
   GtkWidget *pair_label = gtk_label_new(pair_label_text);
   g_free(pair_label_text);
   gtk_widget_set_halign(pair_label, GTK_ALIGN_START);
-  gtk_widget_set_valign(pair_label, GTK_ALIGN_CENTER);
-  gtk_grid_attach(GTK_GRID(grid), pair_label, 2, row, 1, 2);
+  pv->pair[PORT_COL_LABEL] = pair_label;
+
+  attach_port_row(grid, pv->pair, port_row_cols, row, 2);
 
   // Store reference for stereo link updates
   snk_left->config_io_pair_label = pair_label;
@@ -963,16 +1025,6 @@ static int add_mixer_snk_pair_to_grid(
   );
 
   // Setup visibility toggling
-  struct pair_visibility_data *pv = g_malloc0(sizeof(struct pair_visibility_data));
-  pv->ch1_enable = ch1_enable;
-  pv->ch1_label = ch1_label;
-  pv->ch1_entry = NULL;
-  pv->ch2_enable = ch2_enable;
-  pv->ch2_label = ch2_label;
-  pv->ch2_entry = NULL;
-  pv->pair_enable = pair_enable;
-  pv->pair_label = pair_label;
-  pv->pair_entry = NULL;
   pv->card = card;
   pv->snk_left = snk_left;
   pv->snk_right = snk_right;
@@ -1013,29 +1065,22 @@ static int add_fixed_src_pair_to_grid(
 ) {
   int linked = alsa_get_elem_value(src_link_elem);
 
+  struct pair_visibility_data *pv =
+    g_malloc0(sizeof(struct pair_visibility_data));
+
   // Individual channel widgets
-  GtkWidget *ch1_enable = create_enable_checkbox(snk_left->enable_elem);
-  if (ch1_enable)
-    gtk_grid_attach(GTK_GRID(grid), ch1_enable, 0, row, 1, 1);
+  struct routing_snk *snks[2] = { snk_left, snk_right };
 
-  GtkWidget *ch1_label = create_mixer_input_label(card, snk_left);
-  gtk_grid_attach(GTK_GRID(grid), ch1_label, 1, row, 1, 1);
+  for (int c = 0; c < 2; c++) {
+    pv->ch[c][PORT_COL_ENABLE] =
+      create_enable_checkbox(snks[c]->enable_elem);
+    pv->ch[c][PORT_COL_LABEL] = create_mixer_input_label(card, snks[c]);
 
-  GtkWidget *ch2_enable =
-    create_enable_checkbox(snk_right->enable_elem);
-  if (ch2_enable)
-    gtk_grid_attach(GTK_GRID(grid), ch2_enable, 0, row + 1, 1, 1);
-
-  GtkWidget *ch2_label = create_mixer_input_label(card, snk_right);
-  gtk_grid_attach(GTK_GRID(grid), ch2_label, 1, row + 1, 1, 1);
+    attach_port_row(grid, pv->ch[c], fixed_mixer_row_cols, row + c, 1);
+  }
 
   // Pair widgets (spanning both rows)
-  GtkWidget *pair_enable =
-    create_enable_checkbox(snk_left->enable_elem);
-  if (pair_enable) {
-    gtk_widget_set_valign(pair_enable, GTK_ALIGN_CENTER);
-    gtk_grid_attach(GTK_GRID(grid), pair_enable, 0, row, 1, 2);
-  }
+  pv->pair[PORT_COL_ENABLE] = create_enable_checkbox(snk_left->enable_elem);
 
   char *pair_label_text = get_mixer_input_pair_label_text(
     card, snk_left, snk_right
@@ -1043,8 +1088,9 @@ static int add_fixed_src_pair_to_grid(
   GtkWidget *pair_label = gtk_label_new(pair_label_text);
   g_free(pair_label_text);
   gtk_widget_set_halign(pair_label, GTK_ALIGN_START);
-  gtk_widget_set_valign(pair_label, GTK_ALIGN_CENTER);
-  gtk_grid_attach(GTK_GRID(grid), pair_label, 1, row, 1, 2);
+  pv->pair[PORT_COL_LABEL] = pair_label;
+
+  attach_port_row(grid, pv->pair, fixed_mixer_row_cols, row, 2);
 
   // Update pair label when source names change
   struct mixer_input_pair_label_data *pair_label_data =
@@ -1083,14 +1129,6 @@ static int add_fixed_src_pair_to_grid(
   }
 
   // Visibility toggling driven by source link state
-  struct pair_visibility_data *pv =
-    g_malloc0(sizeof(struct pair_visibility_data));
-  pv->ch1_enable = ch1_enable;
-  pv->ch1_label = ch1_label;
-  pv->ch2_enable = ch2_enable;
-  pv->ch2_label = ch2_label;
-  pv->pair_enable = pair_enable;
-  pv->pair_label = pair_label;
   pv->card = card;
   pv->snk_left = snk_left;
   pv->snk_right = snk_right;
@@ -1219,10 +1257,19 @@ static void add_snk_enables_for_category(
       // No partner - fall through to single channel handling
     }
 
-    // Single channel (no partner or fixed mixer inputs)
+    // Single channel (no partner or fixed mixer inputs).
+    // Non-fixed mixer/DSP inputs have a link-button column at column 0,
+    // so their checkbox and label shift right by one to stay aligned
+    // with the linkable pairs.
+    gboolean has_link_column =
+      (port_category == PC_MIX || port_category == PC_DSP) &&
+      !card->has_fixed_mixer_inputs;
+    int check_col = has_link_column ? 1 : 0;
+    int label_col = has_link_column ? 2 : 1;
+
     GtkWidget *checkbox = create_enable_checkbox(snk->enable_elem);
     if (checkbox)
-      gtk_grid_attach(GTK_GRID(grid), checkbox, 0, row, 1, 1);
+      gtk_grid_attach(GTK_GRID(grid), checkbox, check_col, row, 1, 1);
 
     // Label
     GtkWidget *label;
@@ -1234,7 +1281,7 @@ static void add_snk_enables_for_category(
       g_free(label_text);
       gtk_widget_set_halign(label, GTK_ALIGN_START);
     }
-    gtk_grid_attach(GTK_GRID(grid), label, 1, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), label, label_col, row, 1, 1);
 
     row++;
 
@@ -1289,32 +1336,27 @@ static void add_src_names_for_category(
       // This is the right channel - skip (already handled with its partner)
       continue;
     } else {
-      // No partner - add as single channel (column 0 is empty for consistency)
+      // No partner - add as single channel (the link column is empty
+      // for consistency)
       char *generic_name = get_src_generic_name(src);
       const char *device_default = get_device_port_name(
         src->card->pid, src->port_category, src->hw_type, 0, src->port_num
       );
+      GtkWidget *widgets[PORT_COL_COUNT] = {0};
 
-      // Enable checkbox at column 1
-      if (src->enable_elem) {
-        GtkWidget *checkbox = create_enable_checkbox(src->enable_elem);
-        if (checkbox)
-          gtk_grid_attach(GTK_GRID(grid), checkbox, 1, row, 1, 1);
-      }
+      widgets[PORT_COL_ENABLE] = create_enable_checkbox(src->enable_elem);
 
-      // Label at column 2
-      GtkWidget *label = gtk_label_new(generic_name);
-      gtk_widget_set_halign(label, GTK_ALIGN_START);
-      gtk_grid_attach(GTK_GRID(grid), label, 2, row, 1, 1);
+      widgets[PORT_COL_LABEL] = gtk_label_new(generic_name);
+      gtk_widget_set_halign(widgets[PORT_COL_LABEL], GTK_ALIGN_START);
+      g_free(generic_name);
 
-      // Entry at column 3
       GtkWidget *entry = make_text_entry_alsa_elem(src->custom_name_elem);
       gtk_widget_set_hexpand(entry, TRUE);
       if (device_default && *device_default)
         gtk_entry_set_placeholder_text(GTK_ENTRY(entry), device_default);
-      gtk_grid_attach(GTK_GRID(grid), entry, 3, row, 1, 1);
+      widgets[PORT_COL_ENTRY] = entry;
 
-      g_free(generic_name);
+      attach_port_row(grid, widgets, port_row_cols, row, 1);
 
       // register with column checkbox if available
       if (col_data && src->enable_elem) {
@@ -1366,33 +1408,32 @@ static void add_snk_names_for_category(
       // This is the right channel - skip (already handled with its partner)
       continue;
     } else {
-      // No partner - add as single channel (column 0 is empty for consistency)
+      // No partner - add as single channel (the link column is empty
+      // for consistency)
       char *generic_name = get_snk_generic_name(snk);
       const char *device_default = get_device_port_name(
         snk->elem->card->pid, snk->elem->port_category,
         snk->elem->hw_type, 1, snk->elem->port_num
       );
+      GtkWidget *widgets[PORT_COL_COUNT] = {0};
 
-      // Enable checkbox at column 1
-      if (snk->enable_elem) {
-        GtkWidget *checkbox = create_enable_checkbox(snk->enable_elem);
-        if (checkbox)
-          gtk_grid_attach(GTK_GRID(grid), checkbox, 1, row, 1, 1);
-      }
+      widgets[PORT_COL_ENABLE] = create_enable_checkbox(snk->enable_elem);
 
-      // Label at column 2
-      GtkWidget *label = gtk_label_new(generic_name);
-      gtk_widget_set_halign(label, GTK_ALIGN_START);
-      gtk_grid_attach(GTK_GRID(grid), label, 2, row, 1, 1);
+      widgets[PORT_COL_LABEL] = gtk_label_new(generic_name);
+      gtk_widget_set_halign(widgets[PORT_COL_LABEL], GTK_ALIGN_START);
+      g_free(generic_name);
 
-      // Entry at column 3
       GtkWidget *entry = make_text_entry_alsa_elem(snk->custom_name_elem);
       gtk_widget_set_hexpand(entry, TRUE);
       if (device_default && *device_default)
         gtk_entry_set_placeholder_text(GTK_ENTRY(entry), device_default);
-      gtk_grid_attach(GTK_GRID(grid), entry, 3, row, 1, 1);
+      widgets[PORT_COL_ENTRY] = entry;
 
-      g_free(generic_name);
+      struct alsa_elem *hw_vol_elem = get_snk_hw_vol_elem(snk);
+      if (hw_vol_elem)
+        widgets[PORT_COL_HW_VOL] = create_hw_vol_button(hw_vol_elem);
+
+      attach_port_row(grid, widgets, port_row_cols, row, 1);
 
       // register with column checkbox if available
       if (col_data && snk->enable_elem) {
@@ -1415,7 +1456,8 @@ static int has_io_for_category(
   int               check_sources,
   int               check_sinks
 ) {
-  if (check_sources) {
+  // Devices without a routing matrix never populate these
+  if (check_sources && card->routing_srcs) {
     for (int i = 0; i < card->routing_srcs->len; i++) {
       struct routing_src *src = &g_array_index(
         card->routing_srcs, struct routing_src, i
@@ -1427,7 +1469,7 @@ static int has_io_for_category(
     }
   }
 
-  if (check_sinks) {
+  if (check_sinks && card->routing_snks) {
     for (int i = 0; i < card->routing_snks->len; i++) {
       struct routing_snk *snk = &g_array_index(
         card->routing_snks, struct routing_snk, i
@@ -2070,31 +2112,45 @@ void add_io_tab(GtkWidget *top_notebook, struct alsa_card *card) {
   add_category_tab(notebook, card, PC_DSP, "DSP", 1, 1);
   add_mixer_tab(notebook, card);
 
-  // I/O tab (only if there are any sub-tabs)
-  if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(notebook)) > 0) {
-    GtkWidget *io_tab_content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_widget_set_margin_top(io_tab_content, 20);
-
-    gtk_box_append(GTK_BOX(io_tab_content), config_help_label(
-      "Use the checkboxes to hide unused inputs and outputs from the display.\n"
-      "You can also give each port a custom name to help identify it.\n"
-      "Use the link buttons to pair adjacent channels as stereo."
-    ));
-
-    gtk_widget_set_vexpand(notebook, TRUE);
-    gtk_box_append(GTK_BOX(io_tab_content), notebook);
-
-    // Restore saved I/O tab and connect signal to save tab changes
-    setup_notebook_tab_persistence(
-      GTK_NOTEBOOK(notebook), card, CONFIG_IO_TAB_KEY
-    );
-
-    GtkWidget *io_tab_label = gtk_label_new("I/O Configuration");
-    g_object_set_data(
-      G_OBJECT(io_tab_content), PAGE_ID_KEY, (gpointer)"io-config"
-    );
-    gtk_notebook_append_page(
-      GTK_NOTEBOOK(top_notebook), io_tab_content, io_tab_label
-    );
+  // Nothing to show, so no tab rather than an empty one
+  if (!gtk_notebook_get_n_pages(GTK_NOTEBOOK(notebook))) {
+    g_object_ref_sink(notebook);
+    g_object_unref(notebook);
+    return;
   }
+
+  GtkWidget *io_tab_content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_top(io_tab_content, 20);
+
+  const char *hw_vol_help =
+    get_elem_by_substr(card->elems, "Volume Control Playback Enum")
+      ? "\nUse the speaker buttons to take an analogue output’s volume "
+        "from the hardware volume knob."
+      : "";
+
+  char *help_text = g_strdup_printf(
+    "Use the checkboxes to hide unused inputs and outputs from the "
+    "display.\n"
+    "You can also give each port a custom name to help identify it.\n"
+    "Use the link buttons to pair adjacent channels as stereo.%s",
+    hw_vol_help
+  );
+  gtk_box_append(GTK_BOX(io_tab_content), config_help_label(help_text));
+  g_free(help_text);
+
+  gtk_widget_set_vexpand(notebook, TRUE);
+  gtk_box_append(GTK_BOX(io_tab_content), notebook);
+
+  // Restore saved I/O tab and connect signal to save tab changes
+  setup_notebook_tab_persistence(
+    GTK_NOTEBOOK(notebook), card, CONFIG_IO_TAB_KEY
+  );
+
+  GtkWidget *io_tab_label = gtk_label_new("I/O Configuration");
+  g_object_set_data(
+    G_OBJECT(io_tab_content), PAGE_ID_KEY, (gpointer)"io-config"
+  );
+  gtk_notebook_append_page(
+    GTK_NOTEBOOK(top_notebook), io_tab_content, io_tab_label
+  );
 }

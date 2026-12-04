@@ -19,11 +19,10 @@
 #include "gtkdial.h"
 #include "glow.h"
 #include "db.h"
+#include "peak-tracker.h"
 
 #define DIAL_MIN_WIDTH 50
 #define DIAL_MAX_WIDTH 70
-
-#define HISTORY_COUNT 50
 
 static int set_value(GtkDial *dial, double newval);
 static int set_level(GtkDial *dial, double newlevel);
@@ -129,7 +128,6 @@ struct _GtkDial {
   gboolean is_linear;
   int taper;
   gboolean can_control;
-  int peak_hold;
 
   int properties_updated;
 
@@ -137,6 +135,11 @@ struct _GtkDial {
   double *taper_breakpoints;
   double *taper_outputs;
   int taper_breakpoints_count;
+
+  // when set, the dial only takes these values: set_value() snaps to
+  // the nearest entry and stepping moves through the entries
+  double *valid_values;
+  int valid_values_count;
 
   // level meter colour breakpoints array
   const int *level_breakpoints;
@@ -184,10 +187,7 @@ struct _GtkDial {
   double peak_angle;
 
   // value history for displaying peak
-  double hist_values[HISTORY_COUNT];
-  long long hist_time[HISTORY_COUNT];
-  double current_peak;
-  int hist_head, hist_tail, hist_count;
+  struct peak_tracker peak_tracker;
 };
 
 G_DEFINE_TYPE(GtkDial, gtk_dial, GTK_TYPE_WIDGET)
@@ -209,17 +209,6 @@ static void dial_measure(
                                       "move-slider", \
                                       "(i)", scroll)
 
-long long current_time = 0;
-
-void gtk_dial_peak_tick(void) {
-  struct timespec ts;
-
-  if (clock_gettime(CLOCK_BOOTTIME, &ts) < 0)
-    return;
-
-  current_time = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 // BEGIN SECTION HELPERS
 
 #define TOTAL_ROTATION_DEGREES 290
@@ -228,6 +217,10 @@ void gtk_dial_peak_tick(void) {
 #define ANGLE_END (-M_PI / 2 + TOTAL_ROTATION / 2)
 
 #define DRAG_FACTOR 0.5
+
+// level arc colour fade: segment size and the overlap between segments
+#define FADE_STEP (2 * M_PI / 360 * 2)
+#define FADE_OVERLAP (2 * M_PI / 360 * 0.5)
 
 // convert val from mn..mx to 0..1 with clamp
 static double calc_valp(double val, double mn, double mx) {
@@ -323,17 +316,107 @@ static double calc_val(double valp, double mn, double mx) {
   return (mx - mn) * valp + mn;
 }
 
-static int calculate_dial_height(int width) {
-  double radius = width / 2;
-  double angle = (360 - TOTAL_ROTATION_DEGREES) / 2 * M_PI / 180;
-  double height = radius + radius * cos(angle);
+/* Where the drawing sits relative to the radius: the arcs are stroked
+ * about the slider radius, half the slider thickness inside it, and
+ * the ticks straddle the arcs out to the background radius.
+ */
+#define ARC_RATIO  (1.0 - 1.0 / 2.2 / 2)
+#define TICK_RATIO (ARC_RATIO + 1.0 / 2.2 / 4)
 
-  return ceil(height);
+/* Half the widest stroke drawn on each: the value arc, the level
+ * blur, which is only on the slider arc when there is no value to
+ * show, and a tick.
+ */
+#define ARC_STROKE   2.0
+#define LEVEL_STROKE 3.0
+#define TICK_STROKE  1.0
+
+/* How far, in pixels, the drawing reaches from the centre in each
+ * direction. The arc sweeps through straight up and out to both
+ * sides, so it sets those; below the centre it stops where the sweep
+ * opens out. The ticks, at zero dB and at each end of the sweep,
+ * stick out past the arc but only in their own direction.
+ */
+struct dial_reach {
+  double up, down, side;
+};
+
+static void add_tick_reach(
+  struct dial_reach *reach,
+  double             radius,
+  double             angle
+) {
+  double tick = radius * TICK_RATIO + TICK_STROKE;
+  double x = fabs(cos(angle)) * tick;
+  double y = sin(angle) * tick;
+
+  if (x > reach->side)
+    reach->side = x;
+  if (-y > reach->up)
+    reach->up = -y;
+  if (y > reach->down)
+    reach->down = y;
 }
 
-static double calculate_dial_radius_from_height(int height) {
-  double angle = (360 - TOTAL_ROTATION_DEGREES) / 2.0 * M_PI / 180.0;
-  return height / (1 + cos(angle));
+static struct dial_reach dial_get_reach(GtkDial *dial, double radius) {
+  struct dial_reach reach;
+
+  // the arc the marks are stroked about, and the outermost of them
+  double ring = radius * ARC_RATIO;
+  double arc = ring + ARC_STROKE;
+
+  /* A level-only dial draws a shadow arc half the slider thickness
+   * wide about the background radius, which takes it out to the full
+   * radius on all but the smallest dials.
+   */
+  if (dial->show_level && !dial->show_value) {
+    if (radius > ring + LEVEL_STROKE) {
+      ring = radius * TICK_RATIO;
+      arc = radius;
+    } else {
+      arc = ring + LEVEL_STROKE;
+    }
+  }
+
+  reach.up = arc;
+  reach.side = arc;
+
+  // the sweep's ends, plus the round cap drawn on them
+  reach.down = sin(ANGLE_END) * ring + (arc - ring);
+
+  add_tick_reach(&reach, radius, ANGLE_START);
+  add_tick_reach(&reach, radius, ANGLE_END);
+
+  double zero_db = gtk_dial_get_zero_db(dial);
+
+  // the taper needs the adjustment, which a dial may not have yet
+  if (dial->adj && zero_db != -G_MAXDOUBLE)
+    add_tick_reach(
+      &reach, radius,
+      calc_val(calc_taper(dial, zero_db), ANGLE_START, ANGLE_END)
+    );
+
+  return reach;
+}
+
+/* The largest radius whose drawing fits in the given space. Which
+ * mark is outermost changes with the radius, so close in on it rather
+ * than inverting the reach.
+ */
+static double dial_radius_for_size(GtkDial *dial, double w, double h) {
+  double lo = 0, hi = DIAL_MAX_WIDTH / 2.0;
+
+  for (int i = 0; i < 24; i++) {
+    double mid = (lo + hi) / 2;
+    struct dial_reach reach = dial_get_reach(dial, mid);
+
+    if (reach.side * 2 <= w && reach.up + reach.down <= h)
+      lo = mid;
+    else
+      hi = mid;
+  }
+
+  return lo;
 }
 
 static int update_dial_properties(GtkDial *dial) {
@@ -355,28 +438,17 @@ static int update_dial_properties(GtkDial *dial) {
   dial->h = height;
   dial->properties_updated = 0;
 
-  // calculate size of dial to fit within the given space
-  if (width > DIAL_MAX_WIDTH)
-    width = DIAL_MAX_WIDTH;
+  /* Fit the drawing to the space by how far it reaches rather than by
+   * its radius, so that the marks touch the edges of the allocation
+   * instead of floating inside it.
+   */
+  dial->radius = dial_radius_for_size(dial, width, height);
 
-  double max_height = calculate_dial_height(DIAL_MAX_WIDTH);
-  if (height > max_height)
-    height = max_height;
+  struct dial_reach reach = dial_get_reach(dial, dial->radius);
 
-  // calculate dial radius
-  double radius_from_width = width / 2;
-  double radius_from_height = calculate_dial_radius_from_height(height);
-
-  dial->radius = radius_from_width < radius_from_height ?
-    radius_from_width : radius_from_height;
-  dial->radius -= 0.5;
-
-  // calculate center of dial
-  double angle = (360 - TOTAL_ROTATION_DEGREES) / 2.0 * M_PI / 180.0;
-  double y_offset = dial->radius * cos(angle);
-
+  // centre what is drawn in whatever space is left over
   dial->cx = dial->w / 2;
-  dial->cy = (dial->h / 2.0) + (dial->radius - y_offset) / 2.0 - 0.5;
+  dial->cy = (dial->h - reach.up - reach.down) / 2.0 + reach.up;
 
   dial->slider_thickness = dial->radius / 2.2;
   dial->knob_radius = dial->radius - dial->slider_thickness;
@@ -441,10 +513,12 @@ static void update_dial_level_values(GtkDial *dial) {
   dial->level_valp = calc_taper_adj(dial, dial->level_adj, dial->level, FALSE);
   dial->level_angle = calc_val(dial->level_valp, ANGLE_START, ANGLE_END);
 
-  if (!dial->peak_hold)
+  if (!dial->peak_tracker.hold_ms)
     return;
 
-  double peak_valp = calc_taper_adj(dial, dial->level_adj, dial->current_peak, FALSE);
+  double peak_valp = calc_taper_adj(
+    dial, dial->level_adj, dial->peak_tracker.peak, FALSE
+  );
   dial->peak_angle = calc_val(peak_valp, ANGLE_START, ANGLE_END);
 }
 
@@ -756,10 +830,7 @@ static void gtk_dial_init(GtkDial *dial) {
   );
   gtk_widget_add_controller(GTK_WIDGET(dial), controller);
 
-  dial->current_peak = -INFINITY;
-  dial->hist_head = 0;
-  dial->hist_tail = 0;
-  dial->hist_count = 0;
+  peak_tracker_init(&dial->peak_tracker);
 
   dial->level = -80.0;
   dial->show_level = FALSE;
@@ -778,12 +849,16 @@ static void dial_measure(
   int            *minimum_baseline,
   int            *natural_baseline
 ) {
+  GtkDial *dial = GTK_DIAL(widget);
+  struct dial_reach min = dial_get_reach(dial, DIAL_MIN_WIDTH / 2.0);
+  struct dial_reach max = dial_get_reach(dial, DIAL_MAX_WIDTH / 2.0);
+
   if (orientation == GTK_ORIENTATION_HORIZONTAL) {
-    *minimum = DIAL_MIN_WIDTH;
-    *natural = DIAL_MAX_WIDTH;
+    *minimum = ceil(min.side * 2);
+    *natural = ceil(max.side * 2);
   } else {
-    *minimum = calculate_dial_height(DIAL_MIN_WIDTH);
-    *natural = calculate_dial_height(DIAL_MAX_WIDTH);
+    *minimum = ceil(min.up + min.down);
+    *natural = ceil(max.up + max.down);
   }
   *minimum_baseline = -1;
   *natural_baseline = -1;
@@ -822,31 +897,26 @@ static void draw_peak(GtkDial *dial, cairo_t *cr, double radius) {
   if (!count)
     return;
 
-  int i;
+  double r, g, b;
 
-  for (i = 0; i < count - 1; i++)
-    if (dial->current_peak < dial->level_breakpoints[i + 1])
-      break;
-
-  const double *colours = &dial->level_colours[i * 3];
-
-  cairo_set_source_rgba_dim(
-    cr, colours[0], colours[1], colours[2], 0.5, 0
+  interpolate_band_colour(
+    dial->level_breakpoints, dial->level_colours, count,
+    dial->peak_tracker.peak, &r, &g, &b
   );
+
+  cairo_set_source_rgba_dim(cr, r, g, b, 0.5, 0);
   cairo_set_line_width(cr, 2);
   cairo_arc(cr, dial->cx, dial->cy, radius, ANGLE_START, dial->peak_angle);
   cairo_stroke(cr);
 
-  cairo_set_source_rgba_dim(
-    cr, colours[0], colours[1], colours[2], 1, 0
-  );
+  cairo_set_source_rgba_dim(cr, r, g, b, 1, 0);
   cairo_set_line_width(cr, 4);
   cairo_arc(cr, dial->cx, dial->cy, radius, angle_start, dial->peak_angle);
   cairo_stroke(cr);
 }
 
 static void show_peak_value(GtkDial *dial, cairo_t *cr) {
-  double value = round(dial->current_peak);
+  double value = round(dial->peak_tracker.peak);
 
   if (value <= gtk_adjustment_get_lower(dial->level_adj))
     return;
@@ -871,6 +941,56 @@ static void show_peak_value(GtkDial *dial, cairo_t *cr) {
   );
 
   pango_cairo_show_layout(cr, dial->peak_layout);
+}
+
+// One band of the level arc, from angle_start up to angle_limit, fading
+// from the band's colour to the next band's colour as the arc advances
+// from angle_start to angle_end. Drawn as short segments of a flat
+// colour, as cairo cannot gradient along an arc.
+static void draw_level_arc_band(
+  GtkDial *dial,
+  cairo_t *cr,
+  double   radius,
+  double   alpha,
+  int      band,
+  double   angle_start,
+  double   angle_end,
+  double   angle_limit
+) {
+  int count = dial->level_breakpoints_count;
+  const double *low = &dial->level_colours[band * 3];
+
+  // the top band has nothing to fade towards
+  if (band == count - 1 || angle_end <= angle_start) {
+    cairo_set_source_rgba_dim(cr, low[0], low[1], low[2], alpha, 0);
+    cairo_arc(cr, dial->cx, dial->cy, radius, angle_start, angle_limit);
+    cairo_stroke(cr);
+    return;
+  }
+
+  const double *high = &dial->level_colours[(band + 1) * 3];
+
+  for (double a = angle_start; a < angle_limit; a += FADE_STEP) {
+    double to = MIN(a + FADE_STEP, angle_limit);
+
+    // colour at the midpoint of the segment
+    double frac = ((a + to) / 2 - angle_start) / (angle_end - angle_start);
+
+    cairo_set_source_rgba_dim(
+      cr,
+      low[0] + (high[0] - low[0]) * frac,
+      low[1] + (high[1] - low[1]) * frac,
+      low[2] + (high[2] - low[2]) * frac,
+      alpha,
+      0
+    );
+
+    // overlap the next segment slightly so no seam shows between them
+    cairo_arc(
+      cr, dial->cx, dial->cy, radius, a, MIN(to + FADE_OVERLAP, angle_limit)
+    );
+    cairo_stroke(cr);
+  }
 }
 
 // draw the level arc (coloured, uses level_angle)
@@ -911,29 +1031,21 @@ static void draw_level_arc(
   }
 
   for (int i = 0; i < count; i++) {
-    const double *colours = &dial->level_colours[i * 3];
-
-    cairo_set_source_rgba_dim(
-      cr,
-      colours[0], colours[1], colours[2],
-      alpha,
-      0
-    );
-
     double angle_start = dial->level_breakpoint_angles[i];
     double angle_end =
       i == count - 1
         ? ANGLE_END
         : dial->level_breakpoint_angles[i + 1];
 
-    if (dial->level_angle < angle_end) {
-      cairo_arc(cr, dial->cx, dial->cy, radius, angle_start, dial->level_angle);
-      cairo_stroke(cr);
-      return;
-    }
+    gboolean last = dial->level_angle < angle_end;
+    double angle_limit = last ? dial->level_angle : angle_end;
 
-    cairo_arc(cr, dial->cx, dial->cy, radius, angle_start, angle_end);
-    cairo_stroke(cr);
+    draw_level_arc_band(
+      dial, cr, radius, alpha, i, angle_start, angle_end, angle_limit
+    );
+
+    if (last)
+      return;
   }
 }
 
@@ -1104,7 +1216,7 @@ static void dial_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
   cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
   cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
 
-  if (dial->peak_hold && dial->show_level && !dial->show_value)
+  if (dial->peak_tracker.hold_ms && dial->show_level && !dial->show_value)
     draw_peak(dial, cr, dial->slider_radius);
 
   // 8. level arc on outer ring (level-only dials)
@@ -1116,7 +1228,7 @@ static void dial_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
 
   // 9. level arc inside knob (dual-purpose dials)
   if (dial->show_level && dial->show_value) {
-    if (dial->peak_hold)
+    if (dial->peak_tracker.hold_ms)
       draw_peak(dial, cr, dial->knob_radius);
 
     draw_level_indicator(
@@ -1125,7 +1237,7 @@ static void dial_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
   }
 
   // 10. peak value text
-  if (dial->peak_hold && dial->show_level)
+  if (dial->peak_tracker.hold_ms && dial->show_level)
     show_peak_value(dial, cr);
 
   cairo_destroy(cr);
@@ -1254,7 +1366,7 @@ static void gtk_dial_get_property(
       g_value_set_boolean(value, dial->can_control);
       break;
     case PROP_PEAK_HOLD:
-      g_value_set_int(value, dial->peak_hold);
+      g_value_set_int(value, dial->peak_tracker.hold_ms);
       break;
     case PROP_LEVEL:
       g_value_set_double(value, dial->level);
@@ -1293,6 +1405,9 @@ void gtk_dial_set_zero_db(GtkDial *dial, double zero_db) {
   dial->zero_db = zero_db;
   dial->properties_updated = 1;
   dial->static_cache_valid = 0;
+
+  // the zero dB tick moves, and with it the size asked for
+  gtk_widget_queue_resize(GTK_WIDGET(dial));
 }
 
 double gtk_dial_get_zero_db(GtkDial *dial) {
@@ -1313,6 +1428,9 @@ void gtk_dial_set_is_linear(GtkDial *dial, gboolean is_linear) {
   dial->is_linear = is_linear;
   dial->properties_updated = 1;
   dial->static_cache_valid = 0;
+
+  // the zero dB tick moves, and with it the size asked for
+  gtk_widget_queue_resize(GTK_WIDGET(dial));
 }
 
 gboolean gtk_dial_get_is_linear(GtkDial *dial) {
@@ -1323,6 +1441,9 @@ void gtk_dial_set_taper(GtkDial *dial, int taper) {
   dial->taper = taper;
   dial->properties_updated = 1;
   dial->static_cache_valid = 0;
+
+  // the zero dB tick moves, and with it the size asked for
+  gtk_widget_queue_resize(GTK_WIDGET(dial));
 }
 
 int gtk_dial_get_taper(GtkDial *dial) {
@@ -1390,11 +1511,11 @@ void gtk_dial_set_level_meter_colours(
 }
 
 void gtk_dial_set_peak_hold(GtkDial *dial, int peak_hold) {
-  dial->peak_hold = peak_hold;
+  dial->peak_tracker.hold_ms = peak_hold;
 }
 
 int gtk_dial_get_peak_hold(GtkDial *dial) {
-  return dial->peak_hold;
+  return dial->peak_tracker.hold_ms;
 }
 
 void gtk_dial_set_level(GtkDial *dial, double level) {
@@ -1410,7 +1531,9 @@ void gtk_dial_set_show_level(GtkDial *dial, gboolean show_level) {
   dial->show_level = show_level;
   dial->properties_updated = 1;
   dial->static_cache_valid = 0;
-  gtk_widget_queue_draw(GTK_WIDGET(dial));
+
+  // the reach, and so the size asked for, depends on this
+  gtk_widget_queue_resize(GTK_WIDGET(dial));
 }
 
 gboolean gtk_dial_get_show_level(GtkDial *dial) {
@@ -1421,7 +1544,9 @@ void gtk_dial_set_show_value(GtkDial *dial, gboolean show_value) {
   dial->show_value = show_value;
   dial->properties_updated = 1;
   dial->static_cache_valid = 0;
-  gtk_widget_queue_draw(GTK_WIDGET(dial));
+
+  // the reach, and so the size asked for, depends on this
+  gtk_widget_queue_resize(GTK_WIDGET(dial));
 }
 
 gboolean gtk_dial_get_show_value(GtkDial *dial) {
@@ -1444,47 +1569,22 @@ GtkAdjustment *gtk_dial_get_adjustment(GtkDial *dial) {
   return dial->adj;
 }
 
-static void gtk_dial_add_hist_value(GtkDial *dial, double value) {
+// Index of the valid value nearest to val
+static int valid_value_nearest(GtkDial *dial, double val) {
+  int best = 0;
 
-  int need_peak_update = 0;
+  for (int i = 1; i < dial->valid_values_count; i++)
+    if (fabs(dial->valid_values[i] - val) <
+        fabs(dial->valid_values[best] - val))
+      best = i;
 
-  // remove the oldest value(s) if they are too old or if the history
-  // is full
-  while (dial->hist_count > 0 &&
-         (dial->hist_time[dial->hist_head] < current_time - dial->peak_hold ||
-          dial->hist_count == HISTORY_COUNT)) {
-
-    // check if the value removed is the current peak
-    if (dial->hist_values[dial->hist_head] >= dial->current_peak)
-      need_peak_update = 1;
-
-    // move the head forward
-    dial->hist_head = (dial->hist_head + 1) % HISTORY_COUNT;
-    dial->hist_count--;
-  }
-
-  // recalculate the peak if needed
-  if (need_peak_update) {
-    dial->current_peak = -INFINITY;
-    for (int i = dial->hist_head;
-         i != dial->hist_tail;
-         i = (i + 1) % HISTORY_COUNT)
-      if (dial->hist_values[i] > dial->current_peak)
-        dial->current_peak = dial->hist_values[i];
-  }
-
-  // add the new value
-  dial->hist_values[dial->hist_tail] = value;
-  dial->hist_time[dial->hist_tail] = current_time;
-  dial->hist_tail = (dial->hist_tail + 1) % HISTORY_COUNT;
-  dial->hist_count++;
-
-  // update the peak if needed
-  if (value > dial->current_peak)
-    dial->current_peak = value;
+  return best;
 }
 
 static int set_value(GtkDial *dial, double newval) {
+  if (dial->valid_values_count)
+    newval = dial->valid_values[valid_value_nearest(dial, newval)];
+
   if (dial->round_digits >= 0) {
     double power;
     int i;
@@ -1525,14 +1625,14 @@ static int set_value(GtkDial *dial, double newval) {
 // level is always in dB, using level_adj range
 static int set_level(GtkDial *dial, double newlevel) {
   double old_level = dial->level;
-  double old_peak = dial->current_peak;
+  double old_peak = dial->peak_tracker.peak;
 
   // track peaks from level
-  gtk_dial_add_hist_value(dial, newlevel);
+  peak_tracker_add(&dial->peak_tracker, newlevel);
 
   dial->level = newlevel;
 
-  if (old_level == newlevel && old_peak == dial->current_peak)
+  if (old_level == newlevel && old_peak == dial->peak_tracker.peak)
     return 0;
 
   // update level display values using level_adj (dB range)
@@ -1540,7 +1640,9 @@ static int set_level(GtkDial *dial, double newlevel) {
   dial->level_angle = calc_val(dial->level_valp, ANGLE_START, ANGLE_END);
 
   // update peak angle
-  double peak_valp = calc_taper_adj(dial, dial->level_adj, dial->current_peak, FALSE);
+  double peak_valp = calc_taper_adj(
+    dial, dial->level_adj, dial->peak_tracker.peak, FALSE
+  );
   dial->peak_angle = calc_val(peak_valp, ANGLE_START, ANGLE_END);
 
   return 1;
@@ -1551,6 +1653,20 @@ static double do_step(GtkDial *dial, double step_amount) {
   double mx = gtk_adjustment_get_upper(dial->adj);
   double newval = gtk_adjustment_get_value(dial->adj);
   double step = gtk_adjustment_get_step_increment(dial->adj);
+
+  // Valid-values dial: apply the step then move to the nearest valid
+  // value, going at least one entry so steps smaller than the local
+  // spacing still move the dial
+  if (dial->valid_values_count) {
+    int idx = valid_value_nearest(dial, newval);
+    int new_idx = valid_value_nearest(dial, newval + step_amount);
+
+    if (new_idx == idx)
+      new_idx += step_amount > 0 ? 1 : -1;
+
+    new_idx = CLAMP(new_idx, 0, dial->valid_values_count - 1);
+    return dial->valid_values[new_idx];
+  }
 
   if (gtk_dial_get_is_linear(dial)) {
     double db_val = linear_value_to_cdb(newval, mn, mx, -8000, 1200) / 100.0;
@@ -1828,8 +1944,33 @@ static gboolean gtk_dial_scroll_controller_scroll(
   return GDK_EVENT_STOP;
 }
 
+void gtk_dial_set_valid_values(
+  GtkDial   *dial,
+  const int *values,
+  int        count
+) {
+  free(dial->valid_values);
+  dial->valid_values = NULL;
+  dial->valid_values_count = 0;
+
+  if (!values || count <= 0)
+    return;
+
+  dial->valid_values = malloc(count * sizeof(double));
+  for (int i = 0; i < count; i++)
+    dial->valid_values[i] = values[i];
+  dial->valid_values_count = count;
+
+  // move the current value onto the table
+  set_value(dial, gtk_dial_get_value(dial));
+}
+
 void gtk_dial_dispose(GObject *o) {
   GtkDial *dial = GTK_DIAL(o);
+
+  free(dial->valid_values);
+  dial->valid_values = NULL;
+  dial->valid_values_count = 0;
 
   free(dial->taper_breakpoints);
   dial->taper_breakpoints = NULL;

@@ -78,6 +78,12 @@ When disabled (Off):
 outputs after disabling speaker switching if you want to hear
 something again.
 
+While speaker switching is enabled, the analogue output controls mark
+outputs 1–2 “Main” and 3–4 “Alt” above their volume dials, with the
+selected pair highlighted and the other dimmed. These tags replace the
+“HW” tag on those outputs, which the device locks to the knob while
+speaker switching is on.
+
 #### Talkback (Scarlett 3rd Gen 18i20 only)
 
 Talkback lets you add another channel (usually the talkback mic) to a
@@ -163,22 +169,23 @@ your arrow keys, Home/End/PgUp/PgDn keys, or use your mouse scroll
 wheel to adjust. You can also double-click on it to quickly toggle the
 volume between off and 0dB.
 
-The biggest interfaces: Scarlett 2nd Gen 18i20, 3rd Gen 18i8, and 3rd
-Gen 18i20 have a switchable hardware/software volume control. The
-position of the big volume knob on the front of the interface is
-indicated by the “HW” dial in the GUI. The analogue outputs can have
-their volume set either by the knob (“HW” setting of the HW/SW button)
-or by the dials on each output (“SW” setting of the HW/SW button).
+The Scarlett 2nd Gen 18i20, 3rd Gen 18i8, 3rd Gen 18i20, and the
+Clarett interfaces can take an analogue output’s volume either from
+the big volume knob on the front of the interface or from that
+output’s own dial in the GUI. The position of the knob is indicated by
+the “HW” dial. Choose which outputs follow the knob with the speaker
+buttons in the I/O Configuration tab of the Configuration window
+(View → Configuration, or Ctrl-G).
 
-When set to HW, the mute/volume status for those channels is
-controlled by the hardware volume knob and the global dim/mute
-controls and the software volume dial and mute button for those
-channels are disabled.
+While an output follows the knob, its volume and mute are set by the
+knob and by the global dim/mute controls, and its own volume dial and
+mute button are disabled. A “HW” tag above the volume dial marks each
+output the knob controls.
 
 There are “mute” and “dim” (reduce volume) buttons below the “HW” dial
-which affect only the outputs with “HW” control enabled. The 3rd Gen
-18i8 doesn’t have physical buttons or indicator lights for these
-controls, but the 18i20 devices do.
+which affect only the outputs following the knob. The 3rd Gen 18i8
+doesn’t have physical buttons or indicator lights for these controls,
+but the 18i20 devices do.
 
 On the other (smaller) interfaces, the big volume knob on the front of
 the interface controls the volume of the Line 1 and 2 outputs. This is
@@ -410,11 +417,12 @@ which meter corresponds to which source or sink.
 
 ## Startup
 
-The Startup window is used to configure settings that are
-applied/relevant when the interface is powered on. Open it with View →
-Startup or press Ctrl-T.
+The Startup tab is used to configure settings that are
+applied/relevant when the interface is powered on. Open the
+Configuration window with View → Configuration or press Ctrl-G, then
+select the Startup tab.
 
-![Startup Window](../img/window-startup.png)
+![Startup Tab](../img/window-startup.png)
 
 ### Standalone
 
@@ -428,7 +436,7 @@ Standalone mode is supported on all devices supported by the kernel
 driver. Even the Scarlett 3rd Gen 4i4 (which is bus-powered) will
 operate in standalone mode.
 
-### Phantom Power Persistence (Scarlett 3rd Gen only)
+### Phantom Power Persistence
 
 When Phantom Power Persistence is enabled, the interface will restore
 the previous Phantom Power/48V setting when the interface is turned
@@ -459,7 +467,6 @@ here.
 | Ctrl-M | Mixer Window |
 | Ctrl-L | Levels Window |
 | Ctrl-G | Configuration Window |
-| Ctrl-T | Startup Window |
 | Ctrl-H | Supported Hardware |
 | Ctrl-/ | About |
 
